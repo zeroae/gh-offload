@@ -21,4 +21,4 @@ To run pieces again, the command pushes a new commit to the same offload branch:
 - `list`, `watch` and `cancel` have to gather all runs of an offload branch.
 - Each push also starts any other workflow of the repo that matches it, as ADR-0001-001 says of the first one.
 - The groups that hold a limit on pieces (ADR-0001-007) need the same names in every run of an offload, or the limit doesn't hold across tries.
-- A retry needs the snapshot, so it is possible only for as long as the offload branch, or its commit, exists.
+- A retry needs the snapshot, so it is certain only for as long as the offload branch exists. After that, it works if GitHub still has the commit (ADR-0001-010).

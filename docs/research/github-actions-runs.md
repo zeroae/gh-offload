@@ -103,6 +103,15 @@ Observed on 2027-01-01 in the history of private repos that use the runners, for
 - **Other end:** the running step fails with "Process completed with exit code 130", like a command that failed. Seen twice, with full steps, both 2 minutes after the warning.
 - **No end:** the runners' runbook describes a job that stayed in progress for 15 minutes after its machine was gone. A re-run was refused, a cancel did nothing, and only a force-cancel of the whole run ended it.
 
+## What stays after a branch is gone
+
+Observed on 2027-01-01 in private repos, for [issue 10](https://github.com/zeroae/gh-offload/issues/10). Nothing was started for it.
+
+- **Commits:** 17 commits of old runs that no branch, tag or pull request holds any more were asked for by SHA. GitHub handed out all 17. Their runs were 7 to 48 days old; when their branches were deleted isn't known. This shows that such a fetch works, not how long it will.
+- **Runs:** a trial offload whose branch had been deleted that day was still found by `branch=<name>` in the list of runs.
+- **Retention:** all 23 private repos keep runs and logs for 90 days.
+- **Git LFS content** doesn't go with the branch. To remove it, GitHub names two ways: "delete and recreate the repository", or contact support. ([docs][lfs-remove])
+
 ## Still unproven
 
 For the prototype, [issue 4](https://github.com/zeroae/gh-offload/issues/4), in the canary repo:
@@ -120,6 +129,7 @@ For the prototype, [issue 4](https://github.com/zeroae/gh-offload/issues/4), in 
 | After a partial re-run, does `filter=latest` list all Pieces or only those re-run? | List the run's jobs after the re-run above. |
 | Do 256 Pieces and a Shared build fit in one run? | Push a workflow with one job and a matrix of 256. This needs 257 jobs, so leave it for the capacity ticket or make every job end at once. |
 
+[lfs-remove]: https://github.com/github/docs/blob/42fad8b6b5dc797ce1d89824228c5ef51e6b315e/content/repositories/working-with-files/managing-large-files/removing-files-from-git-large-file-storage.md?plain=1#L44-L46
 [rerun-intro]: https://github.com/github/docs/blob/42fad8b6b5dc797ce1d89824228c5ef51e6b315e/content/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs.md?plain=1#L4
 [rerun-sha]: https://github.com/github/docs/blob/42fad8b6b5dc797ce1d89824228c5ef51e6b315e/content/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs.md?plain=1#L20
 [rerun-max]: https://github.com/github/docs/blob/42fad8b6b5dc797ce1d89824228c5ef51e6b315e/content/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs.md?plain=1#L22-L24

@@ -14,6 +14,6 @@ An offload commits the snapshot together with a generated workflow file, and pus
 
 - An offload can have more than one commit and run: pieces run again through a new commit on the same branch (ADR-0001-008).
 - This is a guardrail and not a security boundary: whoever can push a branch can already push a workflow. A limit that must hold belongs in the AWS role's trust or in a GitHub environment.
-- Another workflow of the repo that starts on every push also starts on an offload branch. Deleting the branch is a push event too. In the trial, 18 deletions started nothing, but the default branch of that repo had no workflow on push; with one, it is still untested.
+- Another workflow of the repo that starts on every push also starts on an offload branch. Deleting the branch is a push event too. In the trial, 18 deletions started nothing, but the default branch of that repo had no workflow on push; with one, it is still untested. Of 23 private repos checked on 2027-01-01, only a demo repo has a workflow that starts on every push.
 - Over HTTPS, the push needs a token with GitHub's `workflow` scope.
 - The workflow file has the same name in every offload, `.github/workflows/gh-offload.yml`. GitHub keeps listing each file name it has seen in a repo, also after the branch is gone.
