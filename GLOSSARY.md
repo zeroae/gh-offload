@@ -31,3 +31,11 @@ _Avoid_: template, profile, recipe
 **Shared build**:
 The step of an **Offload** that runs once, before its **Pieces**, and hands its files to each of them.
 _Avoid_: prepare job, setup (what every machine does for itself)
+
+**Failed piece**:
+A **Piece** whose command ended with an exit code other than 0.
+_Avoid_: broken, errored
+
+**Lost piece**:
+A **Piece** that stopped before its command ended, without anyone cancelling it. It has no exit code, so it says nothing about the code under test.
+_Avoid_: failed, crashed, interrupted
