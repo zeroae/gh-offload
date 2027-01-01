@@ -21,7 +21,7 @@ One entry of the list that an **Offload** is split by, such as the name of a tes
 _Avoid_: shard, argument
 
 **Piece**:
-The part of an **Offload** that runs on one machine: the command with one **Item**, or the whole command when there is no list.
+The part of an **Offload** that one machine can do alone: the command with one **Item**, or the whole command when there is no list.
 _Avoid_: shard, job, task
 
 **Preset**:
@@ -37,9 +37,17 @@ The steps that every machine of an **Offload** runs for itself before its part o
 _Avoid_: prepare, bootstrap, **Shared build**
 
 **Failed piece**:
-A **Piece** whose command ended with an exit code other than 0.
+A **Piece** whose command ended by itself with an exit code other than 0, or reached its time limit.
 _Avoid_: broken, errored
 
 **Lost piece**:
-A **Piece** that stopped before its command ended, without anyone cancelling it. It has no exit code, so it says nothing about the code under test.
+A **Piece** whose machine was taken away before it passed, or never came. It says nothing about the code under test, whatever exit code it left.
 _Avoid_: failed, crashed, interrupted
+
+**Unstarted piece**:
+A **Piece** whose command never began although its machine was fine, because its **Setup** or a service failed.
+_Avoid_: lost, skipped, failed
+
+**Try**:
+One go at a **Piece**, on one machine. A **Piece** can have several, and the newest one is its result.
+_Avoid_: attempt, run, rerun
