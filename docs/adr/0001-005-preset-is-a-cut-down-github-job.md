@@ -2,7 +2,7 @@
 
 Status: Proposed
 
-A preset in `.github/offload.yml` uses `runs-on`, `env`, `services`, `timeout-minutes`, `run` and `working-directory` with GitHub's spelling and meaning, so a block can be copied from the repo's CI. Only what GitHub has no short form for has words of our own: `presets`, `setup`, `items`, `build` and `path`. Any other key stops the command before the push, with its line and what to use instead. A wrong runner label would otherwise wait for a runner that never comes, and a key that is left out without a word would run something else than the file says.
+A preset in `.github/offload.yml` uses `runs-on`, `env`, `services`, `timeout-minutes`, `run` and `working-directory` with GitHub's spelling and meaning, so a block can be copied from the repo's CI. Only what GitHub has no fitting short form for has words of our own: `presets`, `setup`, `items`, `build`, `path` and `max-pieces`, which is not GitHub's `max-parallel` ([ADR-0001-007](0001-007-all-pieces-start-unless-a-limit-is-asked.md)). Any other key stops the command before the push, with its line and what to use instead. A wrong runner label would otherwise wait for a runner that never comes, and a key that is left out without a word would run something else than the file says.
 
 Every piece of a preset gets the same machine and services. The command needs to know both to add the right labels, and expressions that choose them for each item can only be worked out on GitHub.
 
