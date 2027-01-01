@@ -15,7 +15,7 @@ The limit is built from GitHub's concurrency groups, not from `strategy.max-para
 
 ## Consequences
 
-- With a limit, the next piece of a group started about 95 s after the one before it ended, so a limit suits long pieces.
+- With a limit, the next piece of a group started 85 to 96 s after the one before it ended, so a limit suits long pieces.
 - Each piece is given its group before the run starts. A group with slow pieces goes on while another is already done.
 - By GitHub's documentation, at most 100 jobs can wait in a group, and more are cancelled. So the command must refuse a limit that puts more than 101 pieces in one group: with 256 pieces, a limit of 1 or 2.
 - A waiting piece of a limited offload joins the runners' line only when its turn comes, so pull requests that already wait go first.
