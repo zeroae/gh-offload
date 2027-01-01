@@ -7,7 +7,7 @@ Each claim is **stated** by a source, **observed** with read-only requests to ru
 ## Answers
 
 1. **Yes, through the ordinary API, if the workflow is built for it.** Run the command as a [background step](#route-2-output-windows) and let short steps after it each show the next 10 to 60 seconds of its output. A finished step's log can be read at once. This needs no new access, no secret and no change to the ci-runner stack.
-2. **A running step's log isn't always a 404.** It can be read as soon as the step has printed 2 MB, and then grows by 2 MB at a time. The trial's command printed less. For most commands this is too coarse to be a route.
+2. **A running step's log isn't always a 404.** It can be read as soon as the step has printed 2 MB, and then grows by 2 MB at a time. The trial's command probably printed less (inferred). For most commands this is too coarse to be a route.
 3. **GitHub's own page reads a live feed that a `gh` token can't reach.** The pages treat the token as nobody.
 4. **The limit is requests, not delay.** With windows of one minute, a followed Piece costs 60 requests an hour. That suits about 25 Pieces at once. For more, show one line for each Piece, which costs nothing extra.
 5. **Every other route is worse or needs the owner:** write permissions for the job, an AWS change, or a third party that sees the output.
@@ -50,8 +50,8 @@ Observed, with `GET /repos/{o}/{r}/actions/jobs/{id}/steps/{n}/logs` on steps th
 | `nodejs/node`, tests, 17 minutes in | 404 | 4 minutes later: 404 |
 
 - The job's log behaves the same: readable while the job runs, once it holds 2 MB.
-- The API redirects to a storage link. The links were valid for 10 minutes, although the docs say 1, and they answer range requests. So one API request can serve many reads.
-- This corrects the table in [the earlier note](github-actions-runs.md#logs), and explains its reports of 404: those steps had printed less than 2 MB.
+- The API redirects to a storage link. The link I read was stamped valid for 10 minutes, although the docs say 1, and it answered range requests. So one API request can serve many reads.
+- This corrects the table in [the earlier note](github-actions-runs.md#logs). It would also explain the 404s reported there, if those steps had printed less than 2 MB (inferred).
 
 **Filler** (inferred): a step could print 2 MB of filler whenever its lines should appear. Ten looks would put 20 MB in the step's log and 20 MB in the job's. It buries the real output and leans on a number that GitHub never promised. Not recommended.
 
