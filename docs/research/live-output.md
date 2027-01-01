@@ -2,7 +2,7 @@
 
 Research for [issue 12](https://github.com/zeroae/gh-offload/issues/12), read and observed on 2027-01-01. Source links are pinned to the commit that was read. "Run", "job" and "step" are GitHub's words: an **Offload** is one run, and a **Piece** is one job of it.
 
-Each claim is **stated** by a source, **observed** with read-only requests to running jobs of public repos, or **inferred**. No run was started for this note.
+Each claim is **stated** by a source, **observed** with read-only requests to running jobs of public repos, or **inferred**. No run was started for the research itself. A trial later the same day tried output windows; its results are under [What the trial showed](#what-the-trial-showed), and where they differ from the text above, they are right.
 
 ## Answers
 
@@ -142,26 +142,38 @@ Apart from artifacts and git, no row can beat the windows, because a finished st
 
 **Use output windows (route 2), with the last line as the step's name (2b).** It is the best route that needs nothing from the owner.
 
-**Put it in the first version if the trial below passes.** A Piece of 90 minutes that shows nothing is the largest gap to "as if it had run locally". The cost is one small script and a list of steps in a workflow that is generated anyway. If the trial fails, show each log when its step ends, as today; the user's side of the command stays the same.
+**Put it in the first version.** The trial passed, and the owner agreed on 2027-01-01. A Piece of 90 minutes that shows nothing is the largest gap to "as if it had run locally". The cost is one small script and a list of steps in a workflow that is generated anyway.
 
 - Follow all Pieces live while at most 10 run, which leaves over 3,000 requests an hour to the user's other tools. Above that, show one line for each, and follow the one the user picks.
 - Take the exit code from the annotation, and the complete log from the command's step.
 - Don't ask for a running step's log: it is a 404 for most commands, and GitHub asks clients not to repeat those.
 
-## Still unproven
+## What the trial showed
 
-One Offload of three Pieces in the canary repo settles all but the last point: `ci-fargate-spot`, `ci-cpu-2`, one service, about 6 minutes each. That is 3 jobs and 18 minutes, under 4 cents even at the On-Demand price.
+[Issue 13](https://github.com/zeroae/gh-offload/issues/13) ran one Offload of three Pieces on `ci-fargate-spot`, `ci-cpu-2`, one with a service, in a private repo on 2027-01-01. The code is on [`prototype/13-output-windows`](https://github.com/zeroae/gh-offload/tree/prototype/13-output-windows/prototype). Each Piece had 124 windows: six of 10 s, eighteen of 30 s, the rest of 60 s. All of this is **observed**, once.
 
-| Question | Test that settles it |
+| Question | Result |
 | --- | --- |
-| Do background steps work in a private repo on our runners, also on the patched one with a service? | Piece 1 prints a numbered line each second for 4 minutes with a service, then exits with 7. |
-| Does the annotation still say 7, and only once? | Read the annotations of Piece 1 after it ends. |
-| How late are the lines, and are any lost or doubled? | Print the time and a number in each line. Compare the time with the workstation's, and look for gaps and repeats. |
-| How long do 100 leftover windows take to skip? | Note the time from the end of the command to the end of Piece 1. |
-| Does a step's new name show in the list of jobs while the job runs, and how long may it be? | Name one window with 50, one with 300 and one with 2,000 characters. Poll the list of jobs. |
-| Does cancelling stop the command, and can the last windows still be read? | When Pieces 1 and 3 have ended, cancel the run while Piece 2 still prints. |
-| Does the 2 MB block also hold in a private repo? | Piece 3 prints 5 MB in one step and sleeps for a minute. Ask for its log during the sleep. |
-| Does 124 windows × 256 Pieces make the list of jobs too slow? | Leave it for the capacity ticket; note the size and time of the answer for 3 Pieces here. |
+| Do background steps work on our runners, also on the patched one with a service? | Yes, with runner 2.339.1. |
+| Does the annotation still hold the exit code, once? | Yes: `Process completed with exit code 7.`, one time. |
+| How late are the lines? | Median 13 to 14 s, at most 36 s, polling about every 4 s. A window's log was read 2 to 7 s after its end, always at the first request. |
+| Are lines lost or doubled? | No: 50,580 numbered lines, each once and in order, 50,000 of them printed at once (5 MB). A last line without a line end arrived too. |
+| How long do leftover windows take? | 113 were skipped in less than 0.1 s. |
+| Does a step's new name show while the job runs, and how long may it be? | Yes. Names of 50, 300 and 2,000 characters arrived whole. |
+| Does cancelling stop the command, and what can be read? | The command printed for about 17 s after the request, and was killed when the job completed. All windows, also the one that was cut off, and the command's own log could be read. A step with `if: always()` after the `wait` showed the lines that came after the command's step was cut. |
+| Does the 2 MB block also hold in a private repo? | Yes: 404 until the step had printed 5 MB, then 200 with the three full blocks, while the step still ran. |
+| How big is the list of jobs? | 74 KB for 3 Pieces, 2.7 KB compressed, 0.4 s in the median. So about 6 MB for 256 (inferred). |
+
+**What the trial added:**
+
+- **A window repeats workflow commands.** A `::warning::` that the command prints would count again when a window shows it. Each window wraps its lines in `::stop-commands::`, and the one warning of the trial stayed one. The two marker lines are for the client to drop.
+- **Masks work across steps:** a value masked by the command was `***` in the windows too.
+- **GitHub puts a byte-order mark at the start of every 2 MB block** of a log, in the middle of the file. The client has to remove each one.
+- **A window prints as it reads,** not at its end, so a cancelled window keeps its lines.
+- **Skipped windows take the last line as their name,** since GitHub works the name out for them as well.
+- **Following 3 Pieces took 163 requests in 6 minutes.**
+
+Not tried: 256 Pieces, windows of 60 s, EC2, and a command that runs longer than 12 minutes.
 
 [queue-delay]: https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Common/JobServerQueue.cs#L31-L36
 [feed-url]: https://github.com/actions/runner/blob/55f52e57985ab40b2bce0e5747564787525abaae/src/Runner.Common/JobServerQueue.cs#L124-L138
