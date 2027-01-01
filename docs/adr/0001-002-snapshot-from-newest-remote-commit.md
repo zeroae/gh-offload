@@ -2,7 +2,7 @@
 
 Status: Proposed
 
-The commit of a snapshot has the newest ancestor of HEAD that GitHub already has as its parent, not HEAD itself. So commits that were never pushed stay on the workstation, and everything an offload makes public to the repo is the difference between two trees. The command checks that difference before it pushes, and refuses when a new or changed file looks like a secret, by its name or its content, or is larger than 10 MB. It never asks, because agents run it with nobody to answer; `--allow <path>` lets one file through.
+The commit of a snapshot has the newest ancestor of HEAD that GitHub already has as its parent, not HEAD itself. So commits that were never pushed stay on the workstation, and what an offload sends is the difference between two trees. The command checks that difference before it pushes, and refuses when a new or changed file looks like a secret, by its name or its content, or is larger than 10 MB. It never asks, because agents run it with nobody to answer; `--allow <path>` lets one file through.
 
 The check is there because nothing else does it. Push protection is off in the private repos, the push skips the user's own hooks, and a pushed commit can stay readable after its branch is deleted.
 
