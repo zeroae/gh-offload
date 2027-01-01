@@ -5,7 +5,7 @@ Research for [issue 3](https://github.com/zeroae/gh-offload/issues/3), read on 2
 ## Answers
 
 1. **Retry after the branch is gone: not promised.** Failed jobs can be re-run for 30 days, at most 50 times, on the same commit. `actions/checkout` asks for the commit by its SHA and doesn't need the branch. But GitHub doesn't say how long it keeps a commit that no branch holds. Until a trial shows otherwise, keep the Offload branch for as long as retry must work.
-2. **Logs: when a step ends, at the earliest.** The documented endpoints don't say when a log is ready. Users report that a finished step's log can be read while its job still runs, and a job's whole log once the job ends. Nobody reports a way to read the step that is running. `gh run view --log` is stricter: it waits for the whole run.
+2. **Logs: when a step ends, or once it has printed 2 MB.** The documented endpoints don't say when a log is ready. Users report that a finished step's log can be read while its job still runs, and a job's whole log once the job ends. A later look found that a running step's log can be read in blocks of 2 MB ([live output](live-output.md#route-1b-the-running-steps-log-in-blocks-of-2-mb)). `gh run view --log` is stricter: it waits for the whole run.
 3. **Finding the run: no stated delay, and one push can start none or several.** Each workflow file that matches the push starts its own run. Look for the run by commit, event and workflow path, and give up after a set time.
 4. **Rate limits: enough for 256 jobs, but not through `gh run watch`.** Polling the run and its jobs takes 4 requests. Every 15 seconds that is 960 an hour, out of 5,000 that the user's tools share. `gh run watch` can spend all 5,000 in about 19 refreshes.
 5. **Size: 256 Items fit if they are short.** The limits to design for are 500 KB for the workflow file, 256 jobs for the matrix, and 21,000 characters for a `run` block. No separate limit was found for services or labels. An Item that contains `${{` is not a plain value.
@@ -30,14 +30,14 @@ Pushing the branch again to restore it is a new push, so it can start a second r
 
 | What | While the step runs | Step ended, job still runs | Job ended, run still goes | Run ended |
 | --- | --- | --- | --- | --- |
-| [One step's log][rest-step-log] | 404, reported | works, reported | works, inferred | works, reported |
-| [One job's log][rest-job-log] | 404, reported | 404, reported | works, reported | works |
+| [One step's log][rest-step-log] | 404 until it holds 2 MB, [observed](live-output.md#route-1b-the-running-steps-log-in-blocks-of-2-mb) | works, reported | works, inferred | works, reported |
+| [One job's log][rest-job-log] | 404 until it holds 2 MB, observed | 404 until it holds 2 MB, observed | works, reported | works |
 | [The run's archive][rest-run-log] | 404, reported | 404, reported | 404, reported | works |
 
 - The REST docs describe the three endpoints and their one-minute download links, but not when a log becomes readable.
 - "Reported" means tests by outside users, not a statement by GitHub: [2024-03][d-cunla] for jobs and runs, [2026-11-12][d-step] and [2026-12-21][d-dec] for steps. The November test found a step's log about 15 seconds after the step ended. Both step tests used public repos; the November author says that private repos and self-hosted runners were not tried.
 - The step endpoint is new. It returned 404 for everyone until early November 2026 ([issue][step-issue]).
-- So a long test command that is one step shows nothing through the API until it ends. The runner does send live lines to GitHub, over a websocket of its own ([source][live-feed]), but the REST docs offer no endpoint to read them.
+- So a long test command that is one step shows nothing through the API until it ends or has printed 2 MB. The runner does send live lines to GitHub, over a websocket of its own ([source][live-feed]), but the REST docs offer no endpoint to read them.
 - `gh run view --log` refuses while the job runs, and also while the run does, even with `--job` for a job that has ended ([source][gh-view]). `gh run watch` shows states of jobs and steps, never log lines; [log streaming][gh-3484] is an open request since 2021.
 - `gh event listen` waits without polling, but only for pull requests ([source][gh-event]). An Offload has none.
 - After a partial re-run, the run's archive "only includes the jobs that were re-run" ([docs][partial-archive]). Logs of the other Pieces come from the earlier attempt.
