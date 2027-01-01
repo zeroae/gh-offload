@@ -9,7 +9,7 @@ One command sent to the CI runners, from its **Snapshot** to its exit code. It h
 _Avoid_: run (GitHub's word for what a workflow does), job, batch
 
 **Snapshot**:
-The working tree as it was when the **Offload** started, uncommitted changes included.
+The files of the working tree as they were when the **Offload** started: uncommitted and untracked ones included, ignored ones left out.
 _Avoid_: upload, bundle, copy
 
 **Offload branch**:
