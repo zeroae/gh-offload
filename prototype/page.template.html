@@ -1,0 +1,35 @@
+<!doctype html><html><head><meta charset="utf-8"><title>PROTOTYPE: what you see during an offload</title><style>
+body{font-family:var(--font-sans,system-ui);color:var(--foreground,#222);margin:0;font-size:14px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 8px}.row>b{width:86px;font-weight:600}
+button{font:inherit;padding:4px 10px;border:1px solid var(--border,#ccc);border-radius:var(--radius,6px);background:transparent;color:inherit;cursor:pointer}
+button[aria-pressed=true]{background:var(--primary,#225);color:var(--primary-foreground,#fff);border-color:transparent}
+button:disabled{opacity:.4;cursor:default}button:focus-visible{outline:2px solid var(--ring,#66f);outline-offset:1px}
+pre{font:12px/1.45 var(--font-mono,monospace);background:var(--code-background,#f5f5f5);color:var(--foreground,#222);padding:16px;border-radius:var(--radius,6px);margin:0;overflow:auto}
+#term{height:420px}.d{opacity:.62}.r{color:var(--destructive,#b00)}.g{color:var(--success,#080)}.y{color:var(--warning,#960)}.b{color:var(--info,#06c)}.m{color:var(--chart-5,#a3a)}.c{color:var(--chart-2,#088)}.B{font-weight:700}
+p{margin:8px 0}h3{font-size:15px;margin:18px 0 8px}</style></head><body>
+<p>Made-up offloads, played at ten times real speed. Nothing is started.</p>
+<div id="ctl"></div>
+<pre id="term" tabindex="0" aria-label="Terminal"></pre>
+<div class="row" style="margin-top:8px" id="keys"></div>
+<h3>The other commands</h3><pre id="other"></pre>
+<script>/*UI*/</script>
+<script>
+const $=(i)=>document.getElementById(i),cfg={scenario:'four',who:'person',layout:'table',leave:'cancel'};
+const q=new URLSearchParams(location.search);for(const k in cfg)if(q.get(k))cfg[k]=q.get(k);
+let keys=[],base=0,t0=performance.now();const now=()=>base+(performance.now()-t0)/100;
+const CTL=[['scenario','Offload',Object.entries(UI.SCENARIOS).map(([k,s])=>[k,s.title])],['who','Seen by',[['person','A person'],['agent','An agent or a pipe']]],
+['layout','Layout',[['stream','A: all lines, mixed'],['table','B: one row a piece'],['quiet','C: only changes']]],['leave','Ctrl-C',[['cancel','cancels'],['ask','asks'],['keep','leaves it running']]]];
+const esc=(s)=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+const K={1:'B',2:'d',31:'r',32:'g',33:'y',34:'b',35:'m',36:'c'};
+const html=(s)=>esc(s).replace(/\x1b\[(\d+)m/g,(_,n)=>n==='0'?'</span>':`<span class="${K[n]||''}">`);
+function restart(){keys=[];base=0;t0=performance.now();controls();draw()}
+function controls(){$('ctl').innerHTML='';for(const[k,label,opts]of CTL){const d=document.createElement('div');d.className='row';d.innerHTML=`<b>${label}</b>`;
+for(const[v,name]of opts){const b=document.createElement('button');b.textContent=name;b.setAttribute('aria-pressed',cfg[k]===v);b.disabled=cfg.who==='agent'&&(k==='layout'||k==='leave');b.onclick=()=>{cfg[k]=v;restart()};d.append(b)}$('ctl').append(d)}
+$('keys').innerHTML='';const add=(n,f)=>{const b=document.createElement('button');b.textContent=n;b.onclick=f;$('keys').append(b)};const press=(key)=>()=>{keys.push({t:now(),key});draw()};
+add('Restart',restart);add('Skip 30 s',()=>{base+=30;draw()});add('Ctrl-C',press('^C'));
+if(cfg.who==='agent')add('Time limit kills gh',press('kill'));else{add('d',press('d'));if(cfg.leave==='ask'){add('c',press('c'));add('Enter',press('\r'))}}}
+function draw(){const v=UI.view(cfg,keys,now()),el=$('term'),stick=el.scrollHeight-el.scrollTop-el.clientHeight<30;
+const h='$ gh offload …\n'+v.lines.map(l=>html(l.s)).concat(v.live.map(html)).join('\n')+(v.exit!==null?`\n$ echo $?\n${v.exit}`:'');
+if(el._h!==h){el._h=h;el.innerHTML=h;if(stick)el.scrollTop=el.scrollHeight}}
+$('other').innerHTML=html(UI.OTHER);restart();setInterval(draw,150);
+</script></body></html>
