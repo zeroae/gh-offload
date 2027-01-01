@@ -30,7 +30,11 @@ _Avoid_: template, profile, recipe
 
 **Shared build**:
 The step of an **Offload** that runs once, before its **Pieces**, and hands its files to each of them.
-_Avoid_: prepare job, setup (what every machine does for itself)
+_Avoid_: prepare job, **Setup**
+
+**Setup**:
+The steps that every machine of an **Offload** runs for itself before its part of the work, such as installing a toolchain.
+_Avoid_: prepare, bootstrap, **Shared build**
 
 **Failed piece**:
 A **Piece** whose command ended with an exit code other than 0.
