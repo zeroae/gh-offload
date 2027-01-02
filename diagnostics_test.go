@@ -509,3 +509,39 @@ func TestSlowQueuePollCannotHideWarning(t *testing.T) {
 		})
 	}
 }
+
+func TestSlowJobsReadAfterQueueEndsBeforeTwoMinutes(t *testing.T) {
+	// The run is completed or in progress when the slow jobs read begins.
+	for _, tt := range []struct {
+		wait, latency, jobsLatency time.Duration
+	}{
+		{107 * time.Second, 600 * time.Millisecond, 4 * time.Second},
+		{110 * time.Second, 600 * time.Millisecond, 600 * time.Millisecond},
+		{110 * time.Second, 1200 * time.Millisecond, 4 * time.Second},
+	} {
+		t.Run(tt.wait.String()+"/"+tt.latency.String(), func(t *testing.T) {
+			r := newRepo(t)
+			q := &queuedRun{actions: newActions(r), wait: tt.wait}
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, "/actions/") {
+					latency := tt.latency
+					if strings.HasSuffix(req.URL.Path, "/24/jobs") && q.clock.Now().Sub(q.start) >= tt.wait {
+						latency = tt.jobsLatency
+					}
+					if deadline, ok := req.Context().Deadline(); ok && time.Until(deadline) < latency {
+						q.clock.Sleep(2*time.Minute - q.clock.Now().Sub(q.start))
+						return nil, context.DeadlineExceeded
+					}
+					q.clock.Sleep(latency)
+				}
+				return q.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, q.clock, "--", "true")
+			if got.code != 0 || got.out != "hello\n" {
+				t.Fatalf("got %+v", got)
+			}
+			contains(t, got.err, "started after "+tt.wait.String())
+			excludes(t, got.err, "Still waiting")
+		})
+	}
+}

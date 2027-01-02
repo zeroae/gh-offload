@@ -88,15 +88,17 @@ func (f *follower) follow(sha string) (int, error) {
 		fmt.Fprintf(f.stderr, "  Still waiting after 2 minutes. The budget may be full. %s On-Demand requests for 16 vCPUs never start. Press Ctrl-C to cancel.\n", hint)
 		warned = true
 	}
-	// A run first listed at the deadline may already be running.
-	// Check its Piece before announcing a queue delay.
-	if !f.completed && run.Status != "in_progress" {
-		poll.deadline = f.pushed.Add(startWait)
-	}
+	warnAt := f.pushed.Add(startWait)
+	poll.deadline = warnAt
 	for {
 		done := run.Status == "completed"
 		f.completed = done
 		if !started || done {
+			// Check the Piece before warning during a slow jobs read.
+			// A still-queued Piece re-arms the warning below.
+			if done || run.Status == "in_progress" {
+				poll.deadline = time.Time{}
+			}
 			pieces, err := poll.jobs(run.ID)
 			if err != nil {
 				return 125, err
@@ -108,7 +110,8 @@ func (f *follower) follow(sha string) (int, error) {
 					if at.IsZero() {
 						at = f.clock.Now()
 					}
-					if !poll.deadline.IsZero() && !at.Before(poll.deadline) && !f.clock.Now().Before(poll.deadline) {
+					// A slow read can also confirm that the Piece started late.
+					if !warned && !p.StartedAt.Before(warnAt) && !f.clock.Now().Before(warnAt) {
 						poll.onDeadline()
 					}
 					poll.deadline = time.Time{}
@@ -134,9 +137,9 @@ func (f *follower) follow(sha string) (int, error) {
 			delay = 3 * time.Second
 		}
 		if !started && !warned {
-			poll.deadline = f.pushed.Add(startWait)
-			// Leave time to inspect 30 other runs and poll once more
-			// for a Piece that starts just before the warning.
+			poll.deadline = warnAt
+			// Leave time to inspect 30 other runs, then poll with
+			// three seconds to spare and again in the last second.
 			remaining := poll.deadline.Sub(f.clock.Now())
 			if remaining > 15*time.Second {
 				delay = min(delay, remaining-15*time.Second)
@@ -144,7 +147,12 @@ func (f *follower) follow(sha string) (int, error) {
 				if hint == setupPossible {
 					hint = f.api.setupHint(run, poll.deadline.Add(-time.Second))
 				}
-				delay = max(0, poll.deadline.Sub(f.clock.Now())-time.Second)
+				remaining = poll.deadline.Sub(f.clock.Now())
+				if remaining > 3*time.Second {
+					delay = remaining - 3*time.Second
+				} else {
+					delay = max(0, remaining-time.Second)
+				}
 			} else {
 				delay = max(0, remaining)
 			}
