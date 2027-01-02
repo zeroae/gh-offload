@@ -70,6 +70,8 @@ func allowLines(path, body string) map[int]bool {
 	case ".json", ".jsonl", ".ndjson":
 		return nil
 	}
+	hashOnly := ext == ".sh" || ext == ".bash" || ext == ".zsh" || ext == ".py"
+	prose := ext == ".md" || ext == ".markdown" || ext == ".txt"
 	allowed := map[int]bool{}
 	var quote byte
 	line := 0
@@ -85,7 +87,7 @@ func allowLines(path, body string) map[int]bool {
 				}
 				continue
 			}
-			if c == '\'' && i > 0 && i+1 < len(text) && isLetter(text[i-1]) && isLetter(text[i+1]) {
+			if prose && c == '\'' && i > 0 && i+1 < len(text) && isLetter(text[i-1]) && isLetter(text[i+1]) {
 				continue // apostrophe in a word
 			}
 			if c == '\'' || c == '"' || c == '`' {
@@ -95,9 +97,13 @@ func allowLines(path, body string) map[int]bool {
 			if i > 0 && !strings.ContainsRune(" \t;'\"`)]}", rune(text[i-1])) {
 				continue
 			}
+			if hashOnly && c != '#' {
+				continue
+			}
 			rest := text[i:]
 			switch {
-			case c == '#', c == ';' && ext == ".ini", strings.HasPrefix(rest, "//"), strings.HasPrefix(rest, "--"):
+			case c == '#', c == ';' && ext == ".ini", strings.HasPrefix(rest, "//"):
+			case (ext == ".sql" || ext == ".lua") && strings.HasPrefix(rest, "--"):
 			case strings.HasPrefix(rest, "/*"):
 				rest, _, _ = strings.Cut(rest, "*/")
 			case strings.HasPrefix(rest, "<!--"):
@@ -108,7 +114,7 @@ func allowLines(path, body string) map[int]bool {
 			allowed[line] = marker.MatchString(rest)
 			break
 		}
-		if quote != '`' {
+		if prose || quote != '`' {
 			quote = 0
 		}
 	}
