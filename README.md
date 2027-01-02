@@ -22,7 +22,9 @@ Use a checkout of a **private repository in the zeroae organization** with
 the ZeroAE CI runners enabled. Its `origin` must point to that repository
 on github.com. Sign in with `gh auth login` and make sure Git can push
 branches containing workflows without prompting. For an HTTPS push the
-token needs the `workflow` scope.
+token needs the `workflow` scope. For SSH, the push uses batch mode.
+Use an SSH config file or a simple `GIT_SSH_COMMAND` or `core.sshCommand`
+with literal key options. Shell expressions are not expanded.
 
 Check `git status` first. The Snapshot includes untracked files, unstaged
 edits and conflict markers. Ignored files and unpushed commit history stay

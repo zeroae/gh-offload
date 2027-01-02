@@ -2,7 +2,10 @@ module github.com/zeroae/gh-offload
 
 go 1.27.5
 
-require github.com/betterleaks/betterleaks v1.10.1
+require (
+	github.com/betterleaks/betterleaks v1.10.1
+	github.com/mattn/go-shellwords v1.0.12
+)
 
 require (
 	dario.cat/mergo v1.0.2 // indirect

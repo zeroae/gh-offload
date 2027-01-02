@@ -499,35 +499,46 @@ func TestOriginRewritesMustKeepTheSameRepository(t *testing.T) {
 			excludes(t, msg, "other.git")
 		})
 	}
-	r := newRepo(t)
-	r.git("config", "--unset", "url."+r.bare+".insteadOf")
-	r.git("config", "url.git@github.com:zeroae/example.git.insteadOf", originURL)
-	r.write(".env", "")
-	msg := r.refused("--", "true")
-	contains(t, msg, "--allow .env")
-	excludes(t, msg, "origin")
+	for _, prefix := range []string{"git@github.com:", "ssh://git@ssh.github.com:443/", "https://user@github.com/", "https://user:local-only@github.com/"} {
+		r := newRepo(t)
+		r.git("config", "--unset", "url."+r.bare+".insteadOf")
+		r.git("config", "url."+prefix+".insteadOf", "https://github.com/")
+		r.write(".env", "")
+		msg := r.refused("--", "true")
+		contains(t, msg, "--allow .env")
+		excludes(t, msg, "origin", "local-only")
+	}
 }
 
 func TestSSHPushCannotPrompt(t *testing.T) {
 	r := newRepo(t)
 	r.git("remote", "set-url", "origin", "git@github.com:zeroae/example.git")
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(`#!/bin/sh
+	for _, name := range []string{"ssh", "work-ssh"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(`#!/bin/sh
 case "$*:$GIT_ASKPASS:$SSH_ASKPASS_REQUIRE" in
-  *BatchMode=yes*:false:never) touch "$HOME/batch" ;;
+  *BatchMode=yes*:false:never) echo "${0##*/} $*" > "$HOME/batch" ;;
 esac
 exit 1
 `), 0755); err != nil {
-		t.Fatal(err)
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", bin)
-	t.Setenv("GIT_SSH_COMMAND", "ssh")
 	t.Setenv("GIT_ALLOW_PROTOCOL", "ssh")
 	t.Setenv("GIT_ASKPASS", "echo")
-	got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
-	if _, err := os.Stat(filepath.Join(bin, "batch")); err != nil || got.code != 125 {
-		t.Fatalf("expected noninteractive SSH failure, got %+v", got)
+	r.git("config", "core.sshCommand", "work-ssh -i 'work key' -o BatchMode=no")
+	for _, tc := range []struct{ command, want string }{
+		{"", "work-ssh -o BatchMode=yes -i work key -o BatchMode=no"},
+		{"ssh -i 'env $(echo key)'", "ssh -o BatchMode=yes -i env $(echo key)"},
+	} {
+		t.Setenv("GIT_SSH_COMMAND", tc.command)
+		got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
+		args, err := os.ReadFile(filepath.Join(bin, "batch"))
+		if err != nil || got.code != 125 || !strings.HasPrefix(string(args), tc.want) {
+			t.Errorf("expected noninteractive SSH failure with %q, got %q, %+v", tc.want, args, got)
+		}
 	}
 }
 

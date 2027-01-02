@@ -42,25 +42,32 @@ type github struct {
 	pushURL   string
 }
 
-var originPattern = regexp.MustCompile(`(?i)^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?$`)
+const repoPath = `([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?$`
+const sshOrigin = `git@github\.com:|ssh://git@github\.com/`
+
+var originPattern = regexp.MustCompile(`(?i)^(?:https://github\.com/|` + sshOrigin + `)` + repoPath)
+
+// Only Git's expansion can contain HTTPS userinfo or the alternate SSH
+// endpoint. Neither belongs in the URL we supply on the command line.
+var effectiveOrigin = regexp.MustCompile(`(?i)^(?:https://(?:[a-z0-9._~!$&'()*+,;=:%-]+@)?github\.com/|ssh://git@ssh\.github\.com:443/|` + sshOrigin + `)` + repoPath)
 
 // Ask Git to apply both insteadOf and pushInsteadOf, including the
 // command-only remote used for URL pushes. Never feed the expanded URL
 // back to Git, which could rewrite it a second time.
-func (g gitRepo) checkPushURL(url string) error {
+func (g gitRepo) checkPushURL(url string) (ssh bool, err error) {
 	const problem = "origin has a different push URL. Check Git URL rewrites and set origin to the same private zeroae repository on github.com."
 	verified := originPattern.FindStringSubmatch(url)
 	actual, err := g.git("remote", "get-url", "--push", "--all", "origin")
 	if err != nil || verified == nil || strings.ContainsAny(actual, "\n\r") {
-		return fmt.Errorf(problem)
+		return false, fmt.Errorf(problem)
 	}
 	// Older Git versions omit command-only remotes from get-url.
 	list, err := g.git("-c", pushRemote(url), "remote", "-v")
 	if err != nil || strings.Count(list, url+"\t"+actual+" (push)") != 1 || strings.Count(list, url+"\t") != 2 {
-		return fmt.Errorf(problem)
+		return false, fmt.Errorf(problem)
 	}
-	if m := originPattern.FindStringSubmatch(actual); m != nil && strings.EqualFold(m[1], verified[1]) {
-		return nil
+	if m := effectiveOrigin.FindStringSubmatch(actual); m != nil && strings.EqualFold(m[1], verified[1]) {
+		return !strings.HasPrefix(strings.ToLower(actual), "https://"), nil
 	}
 	// Allow a local bare mirror reached via insteadOf. A push-only
 	// redirect or a different network destination cannot qualify.
@@ -68,11 +75,11 @@ func (g gitRepo) checkPushURL(url string) error {
 		fetch, err := g.git("remote", "get-url", "origin")
 		if err == nil && fetch == actual {
 			if bare, err := g.git("--git-dir="+actual, "rev-parse", "--is-bare-repository"); err == nil && bare == "true" {
-				return nil
+				return false, nil
 			}
 		}
 	}
-	return fmt.Errorf(problem)
+	return false, fmt.Errorf(problem)
 }
 
 func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, error) {
@@ -93,7 +100,7 @@ func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, 
 		}
 		url = pushURL
 	}
-	if err := g.checkPushURL(url); err != nil {
+	if _, err := g.checkPushURL(url); err != nil {
 		return nil, err
 	}
 	api := &github{ctx: g.ctx, clock: clock, repo: match[1], pushURL: url, client: &http.Client{

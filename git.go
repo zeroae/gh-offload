@@ -13,8 +13,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
+
+	"github.com/mattn/go-shellwords"
 )
 
 type gitRepo struct {
@@ -170,10 +173,38 @@ var missingWorkflowScope = regexp.MustCompile("(?i)without [`'\"]?workflow[`'\"]
 
 func pushRemote(url string) string { return "remote." + url + ".url=" + url }
 
+// Git treats GIT_SSH_COMMAND and core.sshCommand as shell input, but
+// GIT_SSH is a single path. Keep ordinary key options without evaluating
+// shell expressions. OpenSSH uses the first value for each option.
+func (g gitRepo) batchSSH() (string, error) {
+	command := os.Getenv("GIT_SSH_COMMAND")
+	if command == "" {
+		var err error
+		command, err = g.git("config", "--default=", "--get", "core.sshCommand")
+		if err != nil {
+			return "", err
+		}
+	}
+	if command == "" {
+		path := os.Getenv("GIT_SSH")
+		if path == "" {
+			path = "ssh"
+		}
+		return quote(path) + " -o BatchMode=yes", nil
+	}
+	parser := &shellwords.Parser{}
+	args, err := parser.Parse(command)
+	if err != nil || parser.Position >= 0 || len(args) == 0 || strings.ContainsAny(command, "\r\n") {
+		return "", errors.New("use a simple SSH command and key options in GIT_SSH_COMMAND or core.sshCommand")
+	}
+	return shellCommand(slices.Insert(args, 1, "-o", "BatchMode=yes")), nil
+}
+
 // An empty expected object means the branch must not already exist.
 func (g gitRepo) push(url, id, sha, expected string) error {
 	// The user can edit Git configuration while preparing or following.
-	if err := g.checkPushURL(url); err != nil {
+	ssh, err := g.checkPushURL(url)
+	if err != nil {
 		return err
 	}
 	ref := "refs/heads/offload/" + id
@@ -183,12 +214,19 @@ func (g gitRepo) push(url, id, sha, expected string) error {
 	cmd := g.command("-c", pushRemote(url),
 		"push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
 		"--force-with-lease="+ref+":"+expected, url, sha+":"+ref)
+	if ssh {
+		command, err := g.batchSSH()
+		if err != nil {
+			return err
+		}
+		cmd.Env = append(cmd.Env, "GIT_SSH_COMMAND="+command)
+	}
 	// Start still checks the interrupt context. Once the push starts,
 	// let Git report whether it landed, even on a terminal-wide Ctrl-C.
 	// Killing Git could hide a branch the server has already accepted.
 	cmd.Cancel = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	_, err := cmd.Output()
+	_, err = cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		if missingWorkflowScope.Match(exit.Stderr) {
