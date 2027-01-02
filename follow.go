@@ -20,8 +20,7 @@ type follower struct {
 	completed       bool
 	commandNumber   int
 	lastWindow      int
-	shown           int
-	hidden          int
+	position        outputCursor
 	gap             bool
 	clock           clock
 	started, pushed time.Time

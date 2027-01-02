@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"iter"
 	"regexp"
@@ -15,9 +16,45 @@ import (
 // The 124 timed windows are followed by wait and one final window.
 const restOffset = windowCount + 2
 
-// Actions consumes these in the command log. Inside stop-commands the
-// same records are literal output and count toward window positions.
-var hiddenCommand = regexp.MustCompile(`(?im)^[ \t]*::(?:debug|add-mask)::`)
+// The runner may consume these commands or log them literally while
+// processing is suspended. Count candidates in both sources, just as
+// show-window does, without trying to identify a masked resume token.
+const commandNames = `(debug|add-mask|add-matcher)`
+
+var workflowCommand = regexp.MustCompile(`(?i)^[[:space:]]*::` + commandNames + `( .*)?::|##\[` + commandNames + `( [^]]*)?\]`)
+
+type outputPosition struct {
+	records, commands, trailing int
+}
+
+func (p outputPosition) ordinary() int { return p.records - p.commands }
+
+// Verify that the ordinary prefix agrees before appending to it. A
+// failed matcher, for example, can add runner diagnostics to one log.
+// Only the already masked log records enter this in-memory check.
+type outputCursor struct {
+	outputPosition
+	prefix maphash.Hash
+}
+
+func (p *outputCursor) advance(line []byte) {
+	p.records++
+	if workflowCommand.Match(line) {
+		p.commands++
+		p.trailing++
+	} else {
+		p.trailing = 0
+		p.prefix.Write(line)
+	}
+}
+
+// Stop and resume records appear in both logs. Between them, adjacent
+// literal commands can straddle a window boundary, even with no ordinary
+// record in between. Count their positions relative to the last one.
+func (p outputPosition) after(other outputPosition) bool {
+	a, b := p.ordinary(), other.ordinary()
+	return a > b || a == b && p.trailing > other.trailing
+}
 
 // Count output records, including a final fragment. Matching by content
 // would lose real repetitions when switching from windows to the command.
@@ -32,10 +69,8 @@ func (f *follower) writeOutput(lines []byte) error {
 	if n != len(lines) {
 		return io.ErrShortWrite
 	}
-	f.shown += bytes.Count(lines, []byte("\n"))
-	f.hidden += len(hiddenCommand.FindAllIndex(lines, -1))
-	if lines[n-1] != '\n' {
-		f.shown++
+	for line := range bytes.Lines(lines) {
+		f.position.advance(line)
 	}
 	return nil
 }
@@ -100,8 +135,8 @@ func (f *follower) showWindows(p job) error {
 }
 
 // Open the command log on the first gap. Pull only up to the next
-// window's position (-1 for EOF), sharing one stream across gaps.
-func (f *follower) commandLog(id int64, command jobStep) (fill func(int) error, closeLog func()) {
+// window's position (nil for EOF), sharing one stream across gaps.
+func (f *follower) commandLog(id int64, command jobStep) (fill func(*outputPosition) error, closeLog func()) {
 	var logErr error
 	next, stop := iter.Pull(func(yield func(string) bool) {
 		if command.Number == 0 {
@@ -115,26 +150,51 @@ func (f *follower) commandLog(id int64, command jobStep) (fill func(int) error, 
 			return nil
 		})
 	})
-	index := 0
-	fill = func(until int) error {
-		for until < 0 || f.shown < until {
-			line, ok := next()
-			if !ok {
-				if err := f.api.ctx.Err(); err != nil {
-					return err
+	var index outputCursor
+	index.prefix.SetSeed(f.position.prefix.Seed())
+	var pending string
+	fill = func(until *outputPosition) error {
+		// The total record count is also a hard limit when an older
+		// marker supplies no separate count of potential commands.
+		for until == nil || f.position.records < until.records && until.after(f.position.outputPosition) {
+			if pending == "" {
+				line, ok := next()
+				if !ok {
+					if err := f.api.ctx.Err(); err != nil {
+						return err
+					}
+					if logErr != nil || until != nil && f.position.records < until.records {
+						fmt.Fprintln(f.stderr, "  output may be incomplete: cannot recover missing lines from the command step log")
+					}
+					break
 				}
-				if logErr != nil || f.shown < until {
-					fmt.Fprintln(f.stderr, "  output may be incomplete: cannot recover missing lines from the command step log")
-					f.shown = max(f.shown, until)
-				}
+				index.advance([]byte(line))
+				pending = line
+			}
+			// The last command(s) in the gap may have been consumed.
+			// Keep the first record beyond them for the next gap.
+			if until != nil && index.after(*until) {
 				break
 			}
-			index++
-			if index+f.hidden > f.shown {
-				if err := f.writeOutput([]byte(line)); err != nil {
+			if index.after(f.position.outputPosition) {
+				if err := f.writeOutput([]byte(pending)); err != nil {
 					return err
 				}
+			} else if f.position.commands > 0 && index.trailing == 0 &&
+				index.ordinary() == f.position.ordinary() &&
+				index.prefix.Sum64() != f.position.prefix.Sum64() {
+				fmt.Fprintln(f.stderr, "  output may be incomplete: workflow commands left the command log out of alignment")
+				stop()
+				pending = ""
+				break
 			}
+			pending = ""
+		}
+		if until != nil && f.position.records < until.records {
+			if until.commands > f.position.commands {
+				fmt.Fprintln(f.stderr, "  output may be incomplete: the command log omitted workflow commands")
+			}
+			f.position.outputPosition = *until
 		}
 		return nil
 	}
@@ -173,25 +233,19 @@ func (f *follower) finishOutput(p job, command jobStep) error {
 			return err
 		}
 		if window.positioned {
-			// A missing window can itself contain records the runner hid.
-			if window.hidden > f.hidden {
-				fmt.Fprintln(f.stderr, "  output may be incomplete: the command log omitted workflow commands")
-				f.shown += window.hidden - f.hidden
-				f.hidden = window.hidden
-			}
-			if err := fill(window.from); err != nil {
+			if err := fill(&window.from); err != nil {
 				return err
 			}
-			for i := window.from; i < f.shown && len(window.lines) > 0; i++ {
+			for i := window.from.records; i < f.position.records && len(window.lines) > 0; i++ {
 				_, window.lines, _ = bytes.Cut(window.lines, []byte("\n"))
 			}
 		} else if gap && len(window.lines) > 0 {
 			// Without a position we can only use one source for the suffix.
-			before := f.shown
-			if err := fill(-1); err != nil {
+			before := f.position.records
+			if err := fill(nil); err != nil {
 				return err
 			}
-			if f.shown > before && !interrupted {
+			if f.position.records > before && !interrupted {
 				return nil
 			}
 		}
@@ -204,7 +258,7 @@ func (f *follower) finishOutput(p job, command jobStep) error {
 		}
 	}
 	if (gap || last < f.commandNumber+restOffset) && (command.Number != 0 || last > f.commandNumber) {
-		return fill(-1)
+		return fill(nil)
 	}
 	return nil
 }
@@ -221,8 +275,7 @@ func (f *follower) streamStep(id int64, step jobStep, emit func(string) error) e
 type outputWindow struct {
 	lines      []byte
 	cut        bool
-	from       int
-	hidden     int
+	from       outputPosition
 	positioned bool
 }
 
@@ -264,18 +317,19 @@ func parseWindow(body []byte) (outputWindow, error) {
 	var window outputWindow
 	open, lines, ok := bytes.Cut(body, []byte("\n"))
 	if at, found := strings.CutPrefix(string(open), "offload-from "); found {
-		position, hidden, hasHidden := strings.Cut(strings.TrimSpace(at), " ")
-		n, err := strconv.Atoi(position)
-		if err != nil || n < 0 {
+		fields := strings.Fields(at)
+		counts := []*int{&window.from.records, &window.from.commands, &window.from.trailing}
+		if len(fields) < 1 || len(fields) > len(counts) {
 			return outputWindow{}, errors.New("invalid output window position")
 		}
-		if hasHidden {
-			window.hidden, err = strconv.Atoi(hidden)
-			if err != nil || window.hidden < 0 || window.hidden > n {
-				return outputWindow{}, errors.New("invalid hidden record count")
+		for i, field := range fields {
+			n, err := strconv.Atoi(field)
+			if err != nil || n < 0 || i > 0 && n > *counts[i-1] {
+				return outputWindow{}, errors.New("invalid output window position")
 			}
+			*counts[i] = n
 		}
-		window.from, window.positioned = n, true
+		window.positioned = true
 		open, lines, ok = bytes.Cut(lines, []byte("\n"))
 	}
 	token, stop := bytes.CutPrefix(bytes.TrimSuffix(open, []byte("\r")), []byte("::stop-commands::"))

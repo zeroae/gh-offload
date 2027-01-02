@@ -7,8 +7,8 @@ d=$RUNNER_TEMP/offload
 until=$((SECONDS + $1))
 # Save byte and record positions together. A cancellation can stop cat
 # before either advances, so the next window can overlap this one.
-read -r from records hidden < "$d/pos"
-echo "offload-from $records${hidden:+ $hidden}"
+read -r from records commands trailing < "$d/pos"
+echo "offload-from $records${commands:+ $commands}${trailing:+ $trailing}"
 token=offload-$RANDOM$RANDOM$RANDOM
 suffix=
 echo "::stop-commands::$token"
@@ -41,10 +41,21 @@ while :; do
       # Count CRLF, CR and LF once, including commands hidden outside
       # stop-commands. Keep the original bytes for replay above.
       tr '\000' '\001' < "$d/lines" | awk '{ sub(/\r$/, ""); gsub(/\r/, "\n"); print }' > "$d/records"
-      records=$((records + $(wc -l < "$d/records")))
-      count=$(grep -Eic '^[[:blank:]]*::(debug|add-mask)::' "$d/records" || :)
-      if [ "$count" -gt 0 ]; then hidden=$((hidden + count)); fi
-      echo "$from $records $hidden" > "$d/next"
+      # Count potential commands even while suspended. The follower
+      # can tell which records actually appeared in the command log.
+      awk -v from="$from" -v n="$records" -v commands="$commands" -v trailing="$trailing" '
+        { n++ }
+        tolower($0) ~ /^[[:space:]]*::(debug|add-mask|add-matcher)( .*)?::|##\[(debug|add-mask|add-matcher)( [^]]*)?\]/ {
+          commands++; trailing++; next
+        }
+        { trailing = 0 }
+        END {
+          printf "%.0f %.0f", from, n
+          if (commands) printf " %.0f", commands
+          if (trailing) printf " %.0f", trailing
+          print ""
+        }' "$d/records" > "$d/next"
+      read -r from records commands trailing < "$d/next"
       mv "$d/next" "$d/pos"
     fi
   fi
