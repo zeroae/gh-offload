@@ -121,12 +121,14 @@ cat > "$d/show-window" <<'OFFLOAD_EOF'
 
 func captureOutput(command []string) string {
 	// Keep bash -e inside the command and quote even a leading keyword
-	// or assignment. Give tee the runner's five seconds to drain if a
-	// descendant inherited the pipe, then close it and reap the reader.
+	// or assignment. Redirect the group so the parent shell's signal
+	// diagnostic follows the command's output through the same pipe.
+	// If a descendant inherited the pipe, give tee the runner's five
+	// seconds to drain, then close it and reap the reader.
 	return `set +e
 /usr/bin/tee "$RUNNER_TEMP/offload/log" < "$RUNNER_TEMP/offload/pipe" &
 trap 'kill "$!" 2>/dev/null' EXIT
-(set -e; ''` + shellCommand(command) + `) > "$RUNNER_TEMP/offload/pipe" 2>&1
+{ (set -e; ''` + shellCommand(command) + `); } > "$RUNNER_TEMP/offload/pipe" 2>&1
 status=$?
 for ((i=0; i<50; i++)); do
   kill -0 "$!" 2>/dev/null || break

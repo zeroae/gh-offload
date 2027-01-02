@@ -513,3 +513,21 @@ func TestHelpExplainsWhenOutputAppears(t *testing.T) {
 	contains(t, strings.Join(strings.Fields(got.out), " "), "while the command runs", "10 seconds", "30 seconds", "60 seconds", "13", "14 seconds", "median", "first 10 minutes", "over a minute", "buffer", "terminal")
 	excludes(t, got.out, "After the run, stdout")
 }
+
+func TestRunnerReplaysShellSignalDiagnosticInOrder(t *testing.T) {
+	steps := pushedSteps(t, "sh", "-c", "echo before; kill -KILL $$")
+	dir := t.TempDir()
+	cmd := shellStep(t, dir, steps[1].Run+"\n"+steps[2].Run)
+	cmd.Env = append(cmd.Env, "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	if err == nil || cmd.ProcessState.ExitCode() != 137 ||
+		!bytes.HasPrefix(out, []byte("before\n")) || bytes.Count(out, []byte("Killed")) != 1 {
+		t.Errorf("command: %q (%v)", out, err)
+	}
+	replay, err := shellStep(t, dir, steps[3].Run).CombinedOutput()
+	// The position and stop marker precede the two lines, then the resume marker follows.
+	lines := strings.Split(strings.TrimSuffix(string(replay), "\n"), "\n")
+	if err != nil || len(lines) != 5 || strings.Join(lines[2:4], "\n")+"\n" != string(out) {
+		t.Fatalf("replay: %q (%v), command: %q", replay, err, out)
+	}
+}
