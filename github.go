@@ -199,7 +199,10 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 	if target == nil {
 		label = "step log"
 	}
-	for attempt := 1; ; attempt++ {
+	// A brief outage should not lose the result of a long command.
+	until := api.clock.Now().Add(5 * time.Minute)
+	backoff, missing := time.Second, 0
+	for {
 		bounded := *client
 		if !api.deadline.IsZero() {
 			remaining := api.deadline.Sub(api.clock.Now())
@@ -209,8 +212,8 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 			bounded.Timeout = min(remaining, bounded.Timeout)
 		}
 		res, err := getURL(api.ctx, &bounded, api.url(path))
-		delay := time.Duration(attempt) * time.Second
-		retry := attempt < 3
+		delay := backoff
+		retry := true
 		if err == nil {
 			if res.StatusCode == http.StatusOK {
 				if target == nil {
@@ -228,11 +231,14 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 				switch {
 				case target == nil && status == http.StatusNotFound:
 					// Storage may lag completion for a few seconds.
-					delay, retry = 2*time.Second, attempt < 15
+					missing++
+					delay, retry = 2*time.Second, missing < 15
 				case status == 429 || status == 403 && (res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0"):
 					if seconds, _ := strconv.ParseInt(res.Header.Get("Retry-After"), 10, 32); seconds > 0 {
-						delay = time.Duration(seconds) * time.Second
-					} else if reset, _ := strconv.ParseInt(res.Header.Get("X-RateLimit-Reset"), 10, 64); reset > 0 {
+						delay = max(delay, time.Duration(seconds)*time.Second)
+					}
+					if reset, _ := strconv.ParseInt(res.Header.Get("X-RateLimit-Reset"), 10, 64); reset > 0 &&
+						(res.Header.Get("X-RateLimit-Remaining") == "0" || res.Header.Get("Retry-After") == "") {
 						delay = max(delay, time.Unix(reset, 0).Sub(api.clock.Now()))
 					}
 				case status < 500:
@@ -243,10 +249,13 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 		} else {
 			err = fmt.Errorf("network error")
 		}
+		if res == nil || res.StatusCode != http.StatusNotFound {
+			backoff = min(2*backoff, 30*time.Second)
+		}
 		if !api.deadline.IsZero() {
 			delay = min(delay, api.deadline.Sub(api.clock.Now()))
 		}
-		if !retry || delay > time.Minute {
+		if !retry || api.clock.Now().Add(delay).After(until) {
 			return nil, fmt.Errorf("cannot read %s: %w", label, err)
 		}
 		if api.retryWait != nil {

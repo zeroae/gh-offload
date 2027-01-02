@@ -39,10 +39,10 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 	for f.clock.Now().Sub(f.pushed) < startWait {
 		for _, number := range []int{1, older} {
 			page, err := api.runs(number)
-			if !f.clock.Now().Before(api.deadline) {
-				break
-			}
 			if err != nil {
+				if !f.clock.Now().Before(api.deadline) {
+					break
+				}
 				return workflowRun{}, err
 			}
 			for _, r := range page.Runs {
@@ -54,7 +54,7 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 					return r, nil
 				}
 			}
-			if len(page.Runs) < 100 || page.Total > 0 && number*100 >= page.Total {
+			if !f.clock.Now().Before(api.deadline) || len(page.Runs) < 100 || page.Total > 0 && number*100 >= page.Total {
 				older = 2
 				break
 			}

@@ -407,3 +407,55 @@ func TestLongQueueRespectsWarningAndRequestBudget(t *testing.T) {
 		t.Fatalf("%d requests, exit %d, stderr %s", requests, code, stderr.String())
 	}
 }
+
+func TestRunListedAtDiscoveryDeadline(t *testing.T) {
+	r := newRepo(t)
+	q := &queuedRun{actions: newActions(r), wait: time.Minute}
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/actions/runs") {
+			elapsed := q.clock.Now().Sub(q.start)
+			if elapsed < 119*time.Second {
+				return response(200, `{"workflow_runs":[]}`), nil
+			}
+			q.clock.Sleep(time.Second)
+		}
+		return q.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, q.clock, "--", "true")
+	if got.code != 0 || got.out != "hello\n" {
+		t.Fatalf("got %+v", got)
+	}
+	excludes(t, got.err, "Ctrl-C")
+}
+
+func TestRateLimitsDuringDiscoveryAndFollowing(t *testing.T) {
+	r := newRepo(t)
+	q := &queuedRun{actions: newActions(r), wait: 3 * time.Minute}
+	var resume time.Time
+	var out, stderr bytes.Buffer
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if q.clock.Now().Before(resume) {
+			t.Fatalf("requested %s before rate limit reset", req.URL.Path)
+		}
+		if resume.IsZero() && strings.HasSuffix(req.URL.Path, "/actions/runs") {
+			resume = q.start.Add(90 * time.Second)
+			res := response(429, "")
+			res.Header = http.Header{"Retry-After": {"90"}}
+			return res, nil
+		}
+		if resume == q.start.Add(90*time.Second) && strings.HasSuffix(req.URL.Path, "/24/jobs") {
+			resume = q.start.Add(q.wait)
+			res := response(403, "")
+			res.Header = make(http.Header)
+			res.Header.Set("X-RateLimit-Remaining", "0")
+			res.Header.Set("X-RateLimit-Reset", fmt.Sprint(resume.Unix()))
+			return res, nil
+		}
+		return q.RoundTrip(req)
+	})
+	code := run([]string{"--", "true"}, r.dir, &out, &stderr, transport, q.clock)
+	if code != 0 || out.String() != "hello\n" || strings.Count(stderr.String(), "Ctrl-C") != 1 {
+		t.Fatalf("exit %d, output %q, stderr %q", code, out.String(), stderr.String())
+	}
+	excludes(t, stderr.String(), "likely")
+}

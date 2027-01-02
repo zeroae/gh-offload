@@ -312,8 +312,14 @@ func TestCommandLogMayAppearAfterCompletion(t *testing.T) {
 	r := newRepo(t)
 	a := newActions(r)
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(req.URL.Path, "/logs") && a.clock.Now().Sub(a.start) < 20*time.Second {
-			return response(404, `{"message":"Not Found"}`), nil
+		if strings.HasSuffix(req.URL.Path, "/logs") {
+			elapsed := a.clock.Now().Sub(a.start)
+			if elapsed < 20*time.Second {
+				return response(404, `{"message":"Not Found"}`), nil
+			}
+			if elapsed < 30*time.Second {
+				return response(503, ""), nil
+			}
 		}
 		return a.RoundTrip(req)
 	})
