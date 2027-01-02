@@ -6,8 +6,9 @@ haven't committed. You can keep editing while the runner works.
 
 ## Build from a checkout
 
-You need Git, Go 1.27.5 or later and the GitHub CLI (`gh`). In your
-`gh-offload` checkout, run
+You need Git 2.34 or later for `git add --sparse`, Go 1.27.5 or later and
+the GitHub CLI (`gh`). Check `git --version` and upgrade Git if needed.
+In your `gh-offload` checkout, run
 
 ```sh
 go build -o gh-offload .

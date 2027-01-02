@@ -61,6 +61,9 @@ func (g gitRepo) input(data string, args ...string) (string, error) {
 		// Never echo stderr. It can include credentials and filter output.
 		var exit *exec.ExitError
 		if args[0] == "add" && errors.As(err, &exit) {
+			if exit.ExitCode() == 129 {
+				return "", errors.New("git add --sparse requires Git 2.34 or later. Check git --version and upgrade Git")
+			}
 			for line := range strings.Lines(string(exit.Stderr)) {
 				match := addFailure.FindStringSubmatch(line)
 				if match == nil || !filepath.IsLocal(match[1]) || strings.Contains(match[1], "://") {

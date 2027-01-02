@@ -191,8 +191,16 @@ func (g gitRepo) lfsPaths(tree, names string) (map[string]bool, error) {
 	if _, err := g.git("init", "--quiet", "--bare", "--template=", "--object-format="+format, tmp); err != nil {
 		return nil, err
 	}
-	cmd := g.command("--git-dir="+tmp, "-c", "core.attributesFile=/dev/null", "check-attr", "--source="+tree, "-z", "--stdin", "filter")
-	cmd.Env = append(cmd.Env, "GIT_ATTR_NOSYSTEM=1", "GIT_OBJECT_DIRECTORY="+objects, "GIT_INDEX_FILE="+filepath.Join(tmp, "index"))
+	// Load the tree into the isolated index so Git before 2.40 can
+	// check it without check-attr --source.
+	g.index = filepath.Join(tmp, "index")
+	read := g.command("--git-dir="+tmp, "read-tree", tree)
+	read.Env = append(read.Env, "GIT_ATTR_NOSYSTEM=1", "GIT_OBJECT_DIRECTORY="+objects)
+	if err := read.Run(); err != nil {
+		return nil, fmt.Errorf("cannot load Git LFS attributes: %w", err)
+	}
+	cmd := g.command("--git-dir="+tmp, "-c", "core.attributesFile=/dev/null", "check-attr", "--cached", "-z", "--stdin", "filter")
+	cmd.Env = read.Env
 	cmd.Stdin = strings.NewReader(names)
 	result, err := cmd.Output()
 	if err != nil {
