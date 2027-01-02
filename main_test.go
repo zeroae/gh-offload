@@ -1,0 +1,446 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const originURL = "https://github.com/zeroae/example.git"
+
+type repo struct {
+	t         *testing.T
+	dir, bare string
+	transport http.RoundTripper
+}
+
+func newRepo(t *testing.T) *repo {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	t.Setenv("GIT_OPTIONAL_LOCKS", "0")
+	tmp := t.TempDir()
+	r := &repo{t: t, dir: filepath.Join(tmp, "work"), bare: filepath.Join(tmp, "remote.git")}
+	git(t, tmp, "init", "-b", "main", r.dir)
+	r.git("config", "user.name", "Test")
+	r.git("config", "user.email", "test@example.org")
+	r.git("commit", "--allow-empty", "-m", "base")
+	r.git("clone", "--bare", ".", r.bare)
+	r.git("config", "url."+r.bare+".insteadOf", originURL)
+	r.git("remote", "add", "origin", originURL)
+	r.git("fetch", "origin")
+	r.transport = repositoryResponse(t, true)
+	return r
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func (r *repo) git(args ...string) string {
+	r.t.Helper()
+	return git(r.t, r.dir, args...)
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (fn roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func repositoryResponse(t *testing.T, private bool) http.RoundTripper {
+	return roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method != "GET" || req.URL.String() != "https://api.github.com/repos/zeroae/example" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL)
+			return nil, fmt.Errorf("unexpected request")
+		}
+		body := fmt.Sprintf(`{"full_name":"zeroae/example","private":%t}`, private)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+}
+
+type testClock struct{ now time.Time }
+
+func (c *testClock) Now() time.Time        { return c.now }
+func (c *testClock) Sleep(d time.Duration) { c.now = c.now.Add(d) }
+
+func (r *repo) refused(args ...string) string {
+	r.t.Helper()
+	before := git(r.t, r.bare, "for-each-ref")
+	objects := git(r.t, r.bare, "count-objects", "-v")
+	var stdout, stderr bytes.Buffer
+	clock := &testClock{now: time.Unix(1_800_000_000, 0)}
+	status := run(args, r.dir, &stdout, &stderr, r.transport, clock)
+	if status != 125 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "refused, nothing was sent") {
+		r.t.Errorf("want refusal with status 125 and empty stdout, got %d, stdout %q, stderr %q", status, stdout.String(), stderr.String())
+	}
+	if after := git(r.t, r.bare, "for-each-ref"); after != before {
+		r.t.Error("remote refs changed")
+	}
+	if git(r.t, r.bare, "count-objects", "-v") != objects {
+		r.t.Error("remote objects changed")
+	}
+	return stderr.String()
+}
+
+func contains(t *testing.T, got string, want ...string) {
+	t.Helper()
+	for _, s := range want {
+		if !strings.Contains(got, s) {
+			t.Errorf("missing %q in %q", s, got)
+		}
+	}
+}
+
+func TestPublicOrigin(t *testing.T) {
+	r := newRepo(t)
+	r.transport = repositoryResponse(t, false)
+	contains(t, r.refused("--", "true"), "origin", "public", "private zeroae")
+}
+
+func TestOutsideOrigin(t *testing.T) {
+	r := newRepo(t)
+	r.git("remote", "set-url", "origin", "git@github.com:another/example.git")
+	contains(t, r.refused("--", "true"), "origin", "outside zeroae", "private zeroae")
+}
+
+func TestDifferentPushDestination(t *testing.T) {
+	r := newRepo(t)
+	r.git("remote", "set-url", "--push", "origin", "git@github.com:another/example.git")
+	contains(t, r.refused("--", "true"), "origin", "push URL", "private zeroae")
+}
+
+func (r *repo) write(path, contents string) {
+	r.t.Helper()
+	name := filepath.Join(r.dir, path)
+	if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(name, []byte(contents), 0644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func TestSecretNamesEvenWithAnUnsafeDestination(t *testing.T) {
+	r := newRepo(t)
+	r.transport = repositoryResponse(t, false)
+	r.write(".env", "PORT=3000")
+	r.write("config/dev.env", "")
+	r.write("keys/id_rsa", "")
+	r.write(".gitignore", "ignored.pem")
+	r.write("ignored.pem", "")
+	msg := r.refused("--", "true")
+	contains(t, msg, "public", ".env looks like it holds a secret", "--allow .env", "--allow config/dev.env", "--allow keys/id_rsa", "Ignore the file")
+	if strings.Contains(msg, "ignored.pem") {
+		t.Errorf("reported ignored file in %q", msg)
+	}
+}
+
+func (r *repo) commit(message string) {
+	r.t.Helper()
+	r.git("add", "--all")
+	r.git("commit", "-m", message)
+}
+
+func excludes(t *testing.T, got string, unwanted ...string) {
+	t.Helper()
+	for _, s := range unwanted {
+		if strings.Contains(got, s) {
+			t.Errorf("unexpected %q in %q", s, got)
+		}
+	}
+}
+
+func TestOnlyChangesSinceNewestOriginAncestor(t *testing.T) {
+	r := newRepo(t)
+	r.write(".env.old", "already on origin")
+	r.write(".env.changed", "original")
+	r.commit("topic")
+	r.git("push", "origin", "HEAD:refs/heads/topic")
+	r.write(".env.local", "local only")
+	r.write(".env.removed", "removed before the Snapshot")
+	r.commit("only on another remote")
+	second := filepath.Join(t.TempDir(), "second.git")
+	r.git("init", "--bare", second)
+	r.git("remote", "add", "second", second)
+	r.git("push", "second", "HEAD:refs/heads/main")
+	r.git("rm", ".env.removed")
+	r.git("commit", "-m", "remove local secret")
+	r.write(".env.changed", "new contents")
+	msg := r.refused("--", "true")
+	contains(t, msg, "--allow .env.local", "--allow .env.changed")
+	excludes(t, msg, ".env.old", ".env.removed")
+}
+
+func TestRootSnapshotIncludesCommittedFiles(t *testing.T) {
+	r := newRepo(t)
+	r.write(".env", "only here")
+	r.commit("local")
+	r.git("update-ref", "-d", "refs/remotes/origin/main")
+	contains(t, r.refused("--", "true"), "--allow .env")
+	r.git("fetch", "origin")
+	r.git("checkout", "--orphan", "new")
+	contains(t, r.refused("--", "true"), "--allow .env")
+}
+
+// Synthetic input in a recognized token format. Never print a match.
+var testToken = "ghp_" + strings.Repeat("Ab12Cd34Ef56", 3)
+
+func TestSecretInSnapshotContents(t *testing.T) {
+	r := newRepo(t)
+	r.write("config.txt", "old\n"+testToken)
+	r.git("add", "config.txt")
+	r.write("config.txt", "ordinary\n")
+	r.write("settings.txt", "ordinary\n\n"+testToken+"\n")
+	msg := r.refused("--", "true")
+	contains(t, msg, "settings.txt looks like it holds a secret", "line 3", "--allow settings.txt")
+	excludes(t, msg, "config.txt", testToken)
+}
+
+func TestAllowOneLineAndOneFile(t *testing.T) {
+	r := newRepo(t)
+	r.write("allowed/.env", testToken)
+	r.write("other/.env", "")
+	r.write("notes.txt", testToken+" # betterleaks:allow\n"+testToken+"\n")
+	msg := r.refused("--allow", "allowed/.env", "--", "true")
+	contains(t, msg, "--allow other/.env", "notes.txt looks like it holds a secret (line 2)")
+	excludes(t, msg, "allowed/.env", "line 1", testToken)
+}
+
+func TestLargeFileExceptionIsExact(t *testing.T) {
+	r := newRepo(t)
+	data := strings.Repeat("x", 10*1024*1024+1)
+	r.write("logs/one.bin", data)
+	r.write("logs/two.bin", data)
+	r.write(".env", testToken)
+	msg := r.refused("--allow", "logs/one.bin", "--allow", ".env", "--", "true")
+	contains(t, msg, "logs/two.bin", "10 MB", "--allow logs/two.bin")
+	excludes(t, msg, "logs/one.bin", ".env", testToken)
+}
+
+func TestLFSIsAlwaysRefused(t *testing.T) {
+	r := newRepo(t)
+	pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 1024\n"
+	r.write("already.data", "no pointer")
+	r.write("pointer", pointer)
+	r.write(".gitattributes", "*.data filter=lfs diff=lfs merge=lfs -text\n")
+	r.commit("LFS files")
+	r.git("push", "origin", "main")
+	r.write("fresh.data", "untracked")
+	r.write("allowed", pointer)
+	msg := r.refused("--allow", "already.data", "--allow", "allowed", "--", "true")
+	contains(t, msg, "already.data", "pointer", "fresh.data", "allowed", "Git LFS", "Remove")
+	excludes(t, msg, "--allow")
+}
+
+func TestNestedRepositoriesAreOmittedBeforeStaging(t *testing.T) {
+	r := newRepo(t)
+	r.git("init", "unborn")
+	r.write("unborn/.env", "")
+	r.git("worktree", "add", "--detach", "nested/tree", "HEAD")
+	r.write("nested/tree/secret.key", "")
+	r.git("clone", r.bare, "checkout")
+	r.write("checkout/dev.env", "")
+	r.write("outside.env", "")
+	msg := r.refused("--", "true")
+	contains(t, msg, "--allow outside.env")
+	excludes(t, msg, "unborn/.env", "nested/tree/secret.key", "checkout/dev.env")
+	for line := range strings.Lines(msg) {
+		if strings.Contains(line, "left out") {
+			contains(t, line, "unborn", "nested/tree", "checkout")
+			return
+		}
+	}
+	t.Errorf("missing one-line notice in %q", msg)
+}
+
+func TestStagedNestedRepositoryIsNotASubmodule(t *testing.T) {
+	r := newRepo(t)
+	r.git("clone", r.bare, "standalone")
+	r.git("add", "standalone")
+	r.write("converted/secret.key", "")
+	r.git("add", "converted")
+	r.git("init", "converted")
+	r.write("outside.env", "")
+	msg := r.refused("--", "true")
+	contains(t, msg, "--allow outside.env", "left out", "standalone", "converted")
+	excludes(t, msg, "converted/secret.key")
+}
+
+func (r *repo) userState() map[string]string {
+	r.t.Helper()
+	state := map[string]string{
+		"branch": r.git("symbolic-ref", "HEAD"),
+		"HEAD":   r.git("rev-parse", "HEAD"),
+		"stash":  r.git("stash", "list", "--format=%H"),
+		"refs":   r.git("for-each-ref"),
+		"status": r.git("status", "--porcelain=v2"),
+	}
+	index := strings.TrimSuffix(r.git("rev-parse", "--git-path", "index"), "\n")
+	for name := range strings.SplitSeq(index+"\x00"+r.git("ls-files", "-co", "-z"), "\x00") {
+		if name == "" || strings.HasSuffix(name, "/") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(r.dir, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		state[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	return state
+}
+
+func TestHiddenEditsStayLocalAndUserStateIsIntact(t *testing.T) {
+	r := newRepo(t)
+	for _, path := range []string{"skip", "assume", "no-edit", "partial", "gone"} {
+		r.write(path, "base\n")
+	}
+	r.write(".gitignore", "ignored\n")
+	r.commit("local")
+	r.write("partial", "save")
+	r.git("stash", "push")
+	r.git("update-index", "--skip-worktree", "skip")
+	r.git("update-index", "--assume-unchanged", "assume", "no-edit")
+	r.write("skip", testToken)
+	r.write("assume", testToken)
+	r.write("partial", "staged")
+	r.git("add", "partial")
+	r.write("partial", "unstaged")
+	r.write("ignored", testToken)
+	r.write("untracked.env", "")
+	if err := os.Remove(filepath.Join(r.dir, "gone")); err != nil {
+		t.Fatal(err)
+	}
+	r.git("init", "unborn")
+
+	before := r.userState()
+	msg := r.refused("--", "true")
+	if after := r.userState(); !reflect.DeepEqual(before, after) {
+		t.Error("branch, HEAD, refs, stash, status, index or files changed")
+	}
+	contains(t, msg, "--allow untracked.env")
+	excludes(t, msg, "--allow assume", "--allow skip", "ignored", "no-edit", testToken)
+	for line := range strings.Lines(msg) {
+		if strings.Contains(line, "left out") {
+			contains(t, line, "unborn", "skip", "assume")
+			return
+		}
+	}
+	t.Errorf("missing one-line notice in %q", msg)
+}
+
+func TestEveryCommandAndEnvironmentInputIsChecked(t *testing.T) {
+	r := newRepo(t)
+	r.write("other.env", "")
+	msg := r.refused("--env", "FIRST="+testToken, "--env", "FIRST=clean", "--env=SECOND="+testToken, "--", "tool", testToken, "--value="+testToken)
+	contains(t, msg, "--env FIRST", "--env SECOND", "argument 2", "argument 3", "secret", "--allow .github/workflows/gh-offload.yml", "--allow other.env")
+	excludes(t, msg, testToken)
+}
+
+func TestGeneratedWorkflowReplacesLocalFileOnlyInSnapshot(t *testing.T) {
+	r := newRepo(t)
+	r.write(".github/workflows/gh-offload.yml", testToken)
+	r.write("other.env", "")
+	before := r.userState()
+	msg := r.refused("--env", "VALUE=a=b", "--", "true")
+	contains(t, msg, "--allow other.env")
+	excludes(t, msg, "gh-offload.yml", testToken)
+	if !reflect.DeepEqual(before, r.userState()) {
+		t.Error("local workflow or index changed")
+	}
+}
+
+func TestAllowWorkflowDoesNotBypassItsLimits(t *testing.T) {
+	r := newRepo(t)
+	r.write("other.env", "")
+	msg := r.refused("--allow", ".github/workflows/gh-offload.yml", "--env", "FIRST="+testToken, "--env", "LONG="+strings.Repeat("x", 500*1024), "--", "echo", testToken, strings.Repeat("'", 6000))
+	contains(t, msg, "--allow other.env", "gh-offload.yml", "500 KB", "run", "21,000 characters", "Shorten")
+	excludes(t, msg, "--allow .github/workflows", "argument 2", "--env FIRST", testToken)
+}
+
+func TestOnlyBetterleaksCommentsExemptTheLine(t *testing.T) {
+	r := newRepo(t)
+	r.write("sample.txt", testToken+" // betterleaks:allow\n"+testToken+" # gitleaks:allow\n"+testToken+" # betterleaks:allowed\n")
+	msg := r.refused("--", "true")
+	contains(t, msg, "line 2", "line 3")
+	excludes(t, msg, "line 1", testToken)
+}
+
+func TestInvalidInputsAreReportedTogether(t *testing.T) {
+	r := newRepo(t)
+	msg := r.refused("--env", "not-valid="+testToken, "--env", "MISSING", "--allow", "--")
+	contains(t, msg, "--env NAME=value", "--allow <path>", "-- <command>")
+	if strings.Count(msg, "Invalid --env") != 2 || !strings.Contains(msg, "--env 1") || !strings.Contains(msg, "--env 2") {
+		t.Errorf("cannot tell which --env inputs failed in %q", msg)
+	}
+	excludes(t, msg, testToken)
+}
+
+func TestGeneratedWorkflowContentsAreScanned(t *testing.T) {
+	r := newRepo(t)
+	r.write(".env", "")
+	r.dir = filepath.Join(r.dir, testToken)
+	if err := os.Mkdir(r.dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	msg := r.refused("--", "true")
+	contains(t, msg, "--allow .env", "--allow .github/workflows/gh-offload.yml", "working directory")
+	excludes(t, msg, testToken)
+}
+
+func TestRemedyNamesExactlyOnePath(t *testing.T) {
+	r := newRepo(t)
+	r.write("config/testing only.key", "")
+	r.write("config/other.key", "")
+	r.write("--local.key", "")
+	msg := r.refused("--allow", "config", "--", "true")
+	contains(t, msg, "--allow 'config/testing only.key'", "--allow config/other.key", "--allow=--local.key")
+}
+
+func TestInternalOrigin(t *testing.T) {
+	r := newRepo(t)
+	r.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		body := `{"full_name":"zeroae/example","private":true,"visibility":"internal"}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	contains(t, r.refused("--", "true"), "origin", "private zeroae")
+}
+
+func TestSplitIndexStaysIntact(t *testing.T) {
+	r := newRepo(t)
+	r.write("base", "base")
+	r.commit("local")
+	r.git("config", "core.splitIndex", "true")
+	r.git("update-index", "--split-index")
+	r.write(".env", "")
+	indexFiles := func() []string {
+		files, err := filepath.Glob(filepath.Join(r.dir, ".git", "sharedindex.*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return files
+	}
+	before := indexFiles()
+	contains(t, r.refused("--", "true"), "--allow .env")
+	if !reflect.DeepEqual(before, indexFiles()) {
+		t.Error("changed the shared index files")
+	}
+}

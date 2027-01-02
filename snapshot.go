@@ -1,0 +1,180 @@
+package main
+
+import (
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+type snapshot struct {
+	tree, parent string
+	omitted      []string
+}
+
+// Stage the working tree in a private copy. Only Git objects go into the
+// repository. The caller can use the same immutable tree after checking it.
+func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
+	prefix, err := g.git("rev-parse", "--show-prefix")
+	if err != nil {
+		return snapshot{}, nil, err
+	}
+	g.dir, err = g.git("rev-parse", "--show-toplevel")
+	if err != nil {
+		return snapshot{}, nil, err
+	}
+	workflow, limits, err := o.workflow(strings.TrimSuffix(prefix, "/"))
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	tmp, err := os.MkdirTemp("", "gh-offload-*")
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	defer os.RemoveAll(tmp)
+
+	index, err := g.git("rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	g.index = filepath.Join(tmp, "index")
+	if data, err := os.ReadFile(index); err == nil {
+		if err := os.WriteFile(g.index, data, 0600); err != nil {
+			return snapshot{}, limits, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return snapshot{}, limits, err
+	}
+
+	omitted, err := g.stage()
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	oid, err := g.input(string(workflow), "hash-object", "-w", "--stdin")
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	if _, err := g.git("update-index", "--add", "--cacheinfo", "100644,"+oid+","+workflowPath); err != nil {
+		return snapshot{}, limits, err
+	}
+	tree, err := g.git("write-tree")
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	parent, err := g.originParent()
+	if err != nil {
+		return snapshot{}, limits, err
+	}
+	s := snapshot{tree: tree, parent: parent, omitted: omitted}
+	problems, err := s.check(g, o)
+	return s, append(limits, problems...), err
+}
+
+func (g gitRepo) stage() ([]string, error) {
+	// Without --directory, Git lists an untracked repository or worktree
+	// with a trailing slash even when it has no commit to stage.
+	others, err := g.git("ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+	nested := map[string]bool{}
+	for name := range strings.SplitSeq(others, "\x00") {
+		if path, ok := strings.CutSuffix(name, "/"); ok {
+			nested[path] = true
+		}
+	}
+	// A previously staged repository is a gitlink. A directory may
+	// also have become a separate repository after its files were staged.
+	tracked, err := g.git("ls-files", "--stage", "-v", "-z")
+	if err != nil {
+		return nil, err
+	}
+	modules, err := g.modulePaths()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var remove strings.Builder
+	hidden := map[string]bool{}
+	for row := range strings.SplitSeq(tracked, "\x00") {
+		meta, path, ok := strings.Cut(row, "\t")
+		if !ok {
+			continue
+		}
+		if meta[0] == 'S' || meta[0] >= 'a' && meta[0] <= 'z' {
+			hidden[path] = true
+		}
+		if strings.HasPrefix(meta[2:], "160000 ") && !modules[path] {
+			nested[path] = true
+		}
+		for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
+			if !seen[dir] {
+				seen[dir] = true
+				if _, err := os.Lstat(filepath.Join(g.dir, dir, ".git")); err == nil {
+					nested[dir] = true
+				}
+			}
+			if nested[dir] {
+				remove.WriteString(path + "\x00")
+				break
+			}
+		}
+		if nested[path] {
+			remove.WriteString(path + "\x00")
+		}
+	}
+	if remove.Len() > 0 {
+		if _, err := g.input(remove.String(), "update-index", "--force-remove", "-z", "--stdin"); err != nil {
+			return nil, err
+		}
+	}
+	omitted := slices.Sorted(maps.Keys(nested))
+	var paths strings.Builder
+	paths.WriteString(":(top)\x00")
+	for _, path := range omitted {
+		paths.WriteString(":(exclude,top,literal)" + path + "\x00")
+	}
+	if _, err = g.input(paths.String(), "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+		return nil, err
+	}
+	if len(hidden) > 0 {
+		// After staging, clear the flags only on our copy so Git can tell
+		// which of the hidden paths actually differ from the staged files.
+		names := strings.Join(slices.Sorted(maps.Keys(hidden)), "\x00") + "\x00"
+		for _, flag := range []string{"--no-skip-worktree", "--no-assume-unchanged"} {
+			if _, err := g.input(names, "update-index", flag, "-z", "--stdin"); err != nil {
+				return nil, err
+			}
+		}
+		diff, err := g.git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
+		if err != nil {
+			return nil, err
+		}
+		for path := range strings.SplitSeq(diff, "\x00") {
+			if hidden[path] {
+				omitted = append(omitted, path)
+			}
+		}
+	}
+	return omitted, nil
+}
+
+func (g gitRepo) modulePaths() (map[string]bool, error) {
+	if _, err := os.Stat(filepath.Join(g.dir, ".gitmodules")); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	settings, err := g.git("config", "-z", "--file", ".gitmodules", "--list")
+	if err != nil {
+		return nil, err
+	}
+	modules := map[string]bool{}
+	for entry := range strings.SplitSeq(settings, "\x00") {
+		key, value, _ := strings.Cut(entry, "\n")
+		if strings.HasPrefix(key, "submodule.") && strings.HasSuffix(key, ".path") {
+			modules[filepath.Clean(value)] = true
+		}
+	}
+	return modules, nil
+}

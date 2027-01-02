@@ -1,0 +1,75 @@
+package main
+
+import (
+	"encoding/json"
+	"regexp"
+	"runtime"
+	"strings"
+	"unicode/utf8"
+)
+
+const workflowPath = ".github/workflows/gh-offload.yml"
+
+type step struct {
+	Name string            `json:"name,omitempty"`
+	Uses string            `json:"uses,omitempty"`
+	With map[string]any    `json:"with,omitempty"`
+	Run  string            `json:"run,omitempty"`
+	Dir  string            `json:"working-directory,omitempty"`
+	Env  map[string]string `json:"env,omitempty"`
+}
+
+func (o options) workflow(dir string) ([]byte, []string, error) {
+	words := make([]string, len(o.command))
+	for i, arg := range o.command {
+		words[i] = quote(arg)
+	}
+	env := map[string]string{}
+	for _, assignment := range o.env {
+		name, value, _ := strings.Cut(assignment, "=")
+		env[name] = literal(value)
+	}
+	steps := []step{
+		{Uses: "actions/checkout@v4", With: map[string]any{"persist-credentials": false}},
+		{Name: "offload", Run: literal(strings.Join(words, " ")), Dir: literal(dir), Env: env},
+	}
+	arch := runtime.GOARCH
+	if arch == "amd64" {
+		arch = "x64"
+	}
+	job := map[string]any{
+		"runs-on": []string{"self-hosted", "ci-fargate-spot", "ci-cpu-4", arch,
+			"ci-job-${{ github.run_id }}-${{ github.run_attempt }}-piece-${{ strategy.job-index }}"},
+		"timeout-minutes": 110,
+		"strategy":        map[string]any{"fail-fast": false, "matrix": map[string]any{"piece": []int{1}}},
+		"steps":           steps,
+	}
+	data, err := json.MarshalIndent(map[string]any{
+		"name":        "gh-offload",
+		"on":          map[string]any{"push": map[string]any{"branches": []string{"offload/**"}}},
+		"permissions": map[string]string{"contents": "read"},
+		"jobs":        map[string]any{"piece": job},
+	}, "", "  ")
+	var problems []string
+	if len(data) > 500*1024 {
+		problems = append(problems, workflowPath+" exceeds 500 KB. Shorten the command or reduce the environment.")
+	}
+	for _, s := range steps {
+		if utf8.RuneCountInString(s.Run) > 21000 {
+			problems = append(problems, workflowPath+" has a run block over 21,000 characters ("+s.Name+"). Shorten it or run a script from the repository.")
+		}
+	}
+	return data, problems, err
+}
+
+// GitHub evaluates expressions before the shell sees the script.
+func literal(s string) string { return strings.ReplaceAll(s, "${{", "${{ '${{' }}") }
+
+var simpleWord = regexp.MustCompile(`^[a-zA-Z0-9_@%+=:,./-]+$`)
+
+func quote(arg string) string {
+	if simpleWord.MatchString(arg) {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'"
+}

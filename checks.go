@@ -1,0 +1,161 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/betterleaks/betterleaks/config"
+	"github.com/betterleaks/betterleaks/detect"
+)
+
+var secretName = regexp.MustCompile(`(?i)(^\.env(?:\..+)?$|\.env$|\.(?:pem|key|p12|pfx)$|^id_(?:rsa|dsa|ecdsa|ed25519)$|^(?:credentials|secrets?)(?:\.json|\.ya?ml)?$|^\.(?:netrc|npmrc|pypirc)$)`)
+
+// Use only the embedded rules. Never verify a candidate against a service.
+var scanner = sync.OnceValues(func() (*detect.Detector, error) {
+	cfg, err := config.Default()
+	if err != nil {
+		return nil, err
+	}
+	d := detect.NewDetectorContext(context.Background(), cfg, detect.ValidationOptions{Enabled: false})
+	// The library also accepts legacy markers and substrings. Keep the
+	// exception to the requested marker on the matching source line.
+	d.IgnoreGitleaksAllow = true
+	return d, nil
+})
+
+var allowLine = regexp.MustCompile(`\bbetterleaks:allow\b`)
+
+func (s snapshot) check(g gitRepo, o options) ([]string, error) {
+	d, err := scanner()
+	if err != nil {
+		return nil, err
+	}
+	paths, err := g.git("ls-tree", "-r", "-z", "-l", "--full-tree", s.tree)
+	if err != nil {
+		return nil, err
+	}
+	changed := map[string]bool{}
+	if s.parent != "" {
+		diff, err := g.git("diff-tree", "-r", "-z", "--name-only", "--diff-filter=d", "--no-renames", s.parent, s.tree)
+		if err != nil {
+			return nil, err
+		}
+		for path := range strings.SplitSeq(diff, "\x00") {
+			changed[path] = true
+		}
+	}
+	var files []blob
+	var names strings.Builder
+	for entry := range strings.SplitSeq(paths, "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if fields[1] != "blob" {
+			continue
+		}
+		size, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, blob{path, fields[2], size})
+		names.WriteString(path + "\x00")
+	}
+	lfs, err := g.lfsPaths(names.String())
+	if err != nil {
+		return nil, err
+	}
+	var problems []string
+	if !o.allow[workflowPath] {
+		problems = append(problems, checkInputs(d, o)...)
+	}
+	var read []blob
+	check := func(path string) bool { return !o.allow[path] && (s.parent == "" || changed[path]) }
+	for _, f := range files {
+		if lfs[f.path] {
+			problems = append(problems, lfsProblem(f.path))
+			continue
+		}
+		if check(f.path) {
+			if secretName.MatchString(filepath.Base(f.path)) {
+				problems = append(problems, f.path+" looks like it holds a secret."+fileRemedy(f.path))
+			}
+			if f.size > 10*1024*1024 {
+				problems = append(problems, f.path+" is over 10 MB."+fileRemedy(f.path))
+				continue
+			}
+		} else if f.size >= 1024 { // Only LFS pointers can matter here.
+			continue
+		}
+		read = append(read, f)
+	}
+	err = g.readBlobs(read, func(f blob, body string) {
+		if lfsPointer.MatchString(body) {
+			problems = append(problems, lfsProblem(f.path))
+		} else if check(f.path) {
+			for _, finding := range d.DetectString(body) {
+				if f.path != workflowPath && finding.StartLine == finding.EndLine && allowLine.MatchString(finding.Line) {
+					continue
+				}
+				problems = append(problems, fmt.Sprintf("%s looks like it holds a secret (line %d).%s", f.path, finding.StartLine, fileRemedy(f.path)))
+			}
+		}
+	})
+	return problems, err
+}
+
+func fileRemedy(path string) string {
+	if path == workflowPath {
+		return "\n  Change the command, environment or working directory, or send it with --allow " + workflowPath
+	}
+	option := "--allow "
+	if strings.HasPrefix(path, "--") {
+		option = "--allow="
+	}
+	return "\n  Ignore the file in git, or send it with " + option + quote(path)
+}
+
+var lfsPointer = regexp.MustCompile(`^version https://(?:git-lfs\.github\.com|hawser\.github\.com)/spec/v1\r?\n(?:.*\n)*?oid sha256:[0-9a-fA-F]{64}\r?\nsize [0-9]+(?:\r?\n|$)`)
+
+func lfsProblem(path string) string {
+	return path + " uses Git LFS. Remove it from the Snapshot or run locally."
+}
+
+func (g gitRepo) lfsPaths(names string) (map[string]bool, error) {
+	result, err := g.input(names, "check-attr", "--cached", "-z", "--stdin", "filter")
+	if err != nil {
+		return nil, err
+	}
+	lfs := map[string]bool{}
+	fields := strings.Split(result, "\x00")
+	for len(fields) >= 3 {
+		if fields[2] == "lfs" {
+			lfs[fields[0]] = true
+		}
+		fields = fields[3:]
+	}
+	return lfs, nil
+}
+
+func checkInputs(d *detect.Detector, o options) []string {
+	var problems []string
+	const issue = " looks like it holds a secret.\n  Remove the value, or send it with --allow " + workflowPath
+	for i, value := range o.command {
+		if len(d.DetectString(value)) > 0 {
+			problems = append(problems, fmt.Sprintf("command argument %d%s", i+1, issue))
+		}
+	}
+	for _, assignment := range o.env {
+		name, _, _ := strings.Cut(assignment, "=")
+		if len(d.DetectString(assignment)) > 0 {
+			problems = append(problems, "--env "+name+issue)
+		}
+	}
+	return problems
+}
