@@ -16,6 +16,7 @@ type follower struct {
 	runID           int64
 	clock           clock
 	started, pushed time.Time
+	limit           time.Duration
 	stdout, stderr  io.Writer
 }
 
@@ -120,9 +121,16 @@ func (f *follower) result(p job) (int, error) {
 			}
 			continue
 		}
-		// A timeout can cancel the command step. Cancellation alone
-		// doesn't tell us whether the Piece reached its limit.
+		// GitHub can mark both the job and step cancelled for a timeout.
+		// Only the job's time limit annotation distinguishes it from Ctrl-C.
 		timedOut := p.Conclusion == "timed_out"
+		if p.Conclusion == "cancelled" && s.Conclusion == "cancelled" {
+			var err error
+			timedOut, err = f.exceededTimeLimit(p.ID)
+			if err != nil {
+				return 125, err
+			}
+		}
 		if s.Conclusion == "skipped" || !timedOut && s.Conclusion != "success" && s.Conclusion != "failure" {
 			break
 		}
@@ -142,6 +150,26 @@ func (f *follower) result(p job) (int, error) {
 		return f.exitCode(p.ID)
 	}
 	return 125, fmt.Errorf("command did not finish")
+}
+
+func (f *follower) exceededTimeLimit(id int64) (bool, error) {
+	var notes []struct {
+		Level   string `json:"annotation_level"`
+		Message string
+	}
+	if err := f.api.get(fmt.Sprintf("check-runs/%d/annotations", id), &notes); err != nil {
+		return false, err
+	}
+	for _, note := range notes {
+		duration, ok := strings.CutPrefix(note.Message, "The job has exceeded the maximum execution time of ")
+		if !ok || note.Level != "failure" {
+			continue
+		}
+		if limit, err := time.ParseDuration(duration); err == nil && limit == f.limit {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {

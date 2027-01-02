@@ -90,7 +90,10 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	} else {
 		fmt.Fprintf(stderr, "  sent %d files, %d of them untracked\n", snap.files, snap.untracked)
 	}
-	f := follower{api: api, clock: clock, started: started, pushed: pushed, stdout: stdout, stderr: stderr}
+	f := follower{
+		api: api, clock: clock, started: started, pushed: pushed,
+		limit: time.Duration(o.timeout) * time.Minute, stdout: stdout, stderr: stderr,
+	}
 	code, err := f.follow(sha, func() {
 		// The run has ended even if Ctrl-C interrupted the log download.
 		g.ctx = context.WithoutCancel(ctx)

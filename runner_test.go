@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"runtime"
 	"slices"
@@ -87,38 +88,45 @@ func TestRefuseInvalidTimeLimitBeforePush(t *testing.T) {
 	}
 }
 
-func runWithJobTimeout(t *testing.T, logStatus int) result {
+// The one-minute trial in the canary repo had a cancelled run, job and
+// command step, with both of these failure annotations on the job.
+const timeoutAnnotations = `[
+	{"annotation_level":"failure","message":"The job has exceeded the maximum execution time of 1m0s"},
+	{"annotation_level":"failure","message":"The operation was canceled."}]`
+
+func runCancelledJob(t *testing.T, minutes int, annotations string, logStatus int) result {
 	t.Helper()
 	r := newRepo(t)
 	a := newActions(r)
+	end := 5*time.Second + time.Duration(minutes)*time.Minute
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		elapsed := a.clock.Now().Sub(a.start)
 		if elapsed >= 12*time.Second {
 			switch strings.TrimPrefix(req.URL.Path, "/repos/zeroae/example") {
 			case "/actions/runs/24":
-				if elapsed < 65*time.Second {
+				if elapsed < end {
 					return response(200, `{"id":24,"status":"in_progress"}`), nil
 				}
-				return response(200, `{"id":24,"status":"completed","conclusion":"failure"}`), nil
+				return response(200, `{"id":24,"status":"completed","conclusion":"cancelled"}`), nil
 			case "/actions/runs/24/jobs":
-				if elapsed < 65*time.Second {
+				if elapsed < end {
 					return response(200, `{"jobs":[{"id":56,"status":"in_progress","started_at":"2027-01-15T08:00:05Z"}]}`), nil
 				}
-				return response(200, `{"jobs":[{"id":56,"status":"completed","conclusion":"timed_out","steps":[
+				return response(200, `{"jobs":[{"id":56,"status":"completed","conclusion":"cancelled","steps":[
 					{"number":2,"name":"Run actions/checkout@v4","conclusion":"success"},
 					{"number":3,"name":"offload","conclusion":"cancelled"}]}]}`), nil
 			case "/actions/jobs/56/steps/3/logs":
 				if logStatus != 200 {
 					return response(logStatus, `{"message":"Not Found"}`), nil
 				}
-				return response(200, "2027-01-15T08:00:06Z working\n2027-01-15T08:01:05Z ##[error]The operation was canceled.\n"), nil
+				return response(200, "2027-01-15T08:00:06Z working\n"+a.start.Add(end).Format(time.RFC3339)+" ##[error]The operation was canceled.\n"), nil
 			case "/check-runs/56/annotations":
-				return response(200, `[{"message":"The operation was canceled."}]`), nil
+				return response(200, annotations), nil
 			}
 		}
 		return a.RoundTrip(req)
 	})
-	got := invoke(r.dir, transport, a.clock, "--timeout", "1", "--", "sh", "-c", "echo working; sleep 120")
+	got := invoke(r.dir, transport, a.clock, "--timeout", fmt.Sprint(minutes), "--", "sh", "-c", "echo working; sleep 7200")
 	if branches := r.remote("for-each-ref", "refs/heads/offload/"); branches != "" {
 		t.Errorf("completed branch left behind: %s", branches)
 	}
@@ -126,23 +134,56 @@ func runWithJobTimeout(t *testing.T, logStatus int) result {
 }
 
 func TestPieceTimeoutReturns124AndKeepsPartialOutput(t *testing.T) {
-	got := runWithJobTimeout(t, 200)
-	if got.code != 124 || got.out != "working\n" {
-		t.Errorf("timed-out Piece, got %+v", got)
+	for _, tc := range []struct {
+		minutes     int
+		annotations string
+	}{
+		{1, timeoutAnnotations},
+		{110, `[
+			{"annotation_level":"failure","message":"The operation was canceled."},
+			{"annotation_level":"failure","message":"The job has exceeded the maximum execution time of 1h50m0s"}]`},
+		{60, `[{"annotation_level":"failure","message":"The job has exceeded the maximum execution time of 60m0s"}]`},
+	} {
+		t.Run(fmt.Sprint(tc.minutes), func(t *testing.T) {
+			got := runCancelledJob(t, tc.minutes, tc.annotations, 200)
+			if got.code != 124 || got.out != "working\n" {
+				t.Errorf("timed-out Piece, got %+v", got)
+			}
+			lines := strings.Split(strings.TrimSpace(got.err), "\n")
+			last := lines[len(lines)-1]
+			contains(t, last, fmt.Sprintf("timed out (%dm limit, 124)", tc.minutes))
+			excludes(t, last, "exit 124", "no result")
+		})
 	}
-	lines := strings.Split(strings.TrimSpace(got.err), "\n")
-	last := lines[len(lines)-1]
-	contains(t, last, "timed out", "124")
-	excludes(t, last, "exit 124", "no result")
 }
 
 func TestPieceTimeoutStillReturns124WithoutALog(t *testing.T) {
-	got := runWithJobTimeout(t, 404)
+	got := runCancelledJob(t, 1, timeoutAnnotations, 404)
 	if got.code != 124 || got.out != "" {
 		t.Errorf("missing log for timed-out Piece, got %+v", got)
 	}
 	contains(t, got.err, "step log", "timed out")
 	excludes(t, got.err, "no result")
+}
+
+func TestCancelledJobWithoutMatchingTimeLimitHasNoResult(t *testing.T) {
+	// This command followed the run to completion without receiving Ctrl-C.
+	for _, tc := range []struct{ name, annotations string }{
+		{"cancelled by request", `[
+			{"annotation_level":"failure","message":"The run was canceled by example."},
+			{"annotation_level":"failure","message":"The operation was canceled."}]`},
+		{"warning", `[{"annotation_level":"warning","message":"The job has exceeded the maximum execution time of 1m0s"}]`},
+		{"different limit", `[{"annotation_level":"failure","message":"The job has exceeded the maximum execution time of 10m0s"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runCancelledJob(t, 1, tc.annotations, 200)
+			if got.code != 125 || got.out != "" {
+				t.Errorf("cancelled job, got %+v", got)
+			}
+			contains(t, got.err, "no result")
+			excludes(t, got.err, "timed out")
+		})
+	}
 }
 
 func TestRunnerHelp(t *testing.T) {
