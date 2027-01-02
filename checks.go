@@ -35,10 +35,6 @@ func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]str
 	if err != nil {
 		return nil, err
 	}
-	paths, err := g.git("ls-tree", "-r", "-z", "-l", "--full-tree", s.tree)
-	if err != nil {
-		return nil, err
-	}
 	changed := map[string]bool{}
 	if s.parent != "" {
 		diff, err := g.git("diff-tree", "-r", "-z", "--name-only", "--diff-filter=d", "--no-renames", s.parent, s.tree)
@@ -48,6 +44,32 @@ func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]str
 		for path := range strings.SplitSeq(diff, "\x00") {
 			changed[path] = true
 		}
+	}
+	var problems []string
+	if !o.allow[workflowPath] {
+		problems = append(problems, checkInputs(d, o)...)
+	}
+	check := func(path string) bool { return !o.allow[path] && (s.parent == "" || changed[path]) }
+	files, issues, err := g.checkFiles(s.tree, "", check)
+	s.files = len(files)
+	for _, f := range files {
+		if untracked[f.path] {
+			s.untracked++
+		}
+	}
+	return append(problems, issues...), err
+}
+
+// All trees must be free of LFS files. Only the Snapshot's own new or
+// changed files go through the size and secret checks.
+func (g gitRepo) checkFiles(tree, prefix string, check func(string) bool) ([]blob, []string, error) {
+	d, err := scanner()
+	if err != nil {
+		return nil, nil, err
+	}
+	paths, err := g.git("ls-tree", "-r", "-z", "-l", "--full-tree", tree)
+	if err != nil {
+		return nil, nil, err
 	}
 	var files []blob
 	var names strings.Builder
@@ -62,28 +84,20 @@ func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]str
 		}
 		size, err := strconv.ParseInt(fields[3], 10, 64)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		files = append(files, blob{path, fields[2], size})
-		if untracked[path] {
-			s.untracked++
-		}
 		names.WriteString(path + "\x00")
 	}
-	s.files = len(files)
 	lfs, err := g.lfsPaths(names.String())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var problems []string
-	if !o.allow[workflowPath] {
-		problems = append(problems, checkInputs(d, o)...)
-	}
 	var read []blob
-	check := func(path string) bool { return !o.allow[path] && (s.parent == "" || changed[path]) }
 	for _, f := range files {
 		if lfs[f.path] {
-			problems = append(problems, lfsProblem(f.path))
+			problems = append(problems, lfsProblem(filepath.Join(prefix, f.path)))
 			continue
 		}
 		if check(f.path) {
@@ -101,7 +115,7 @@ func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]str
 	}
 	err = g.readBlobs(read, func(f blob, body string) {
 		if lfsPointer.MatchString(body) {
-			problems = append(problems, lfsProblem(f.path))
+			problems = append(problems, lfsProblem(filepath.Join(prefix, f.path)))
 		} else if check(f.path) {
 			for _, finding := range d.DetectString(body) {
 				if f.path != workflowPath && finding.StartLine == finding.EndLine && allowLine.MatchString(finding.Line) {
@@ -111,7 +125,7 @@ func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]str
 			}
 		}
 	})
-	return problems, err
+	return files, problems, err
 }
 
 func fileRemedy(path string) string {

@@ -26,52 +26,54 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 	if err != nil {
 		return snapshot{}, nil, err
 	}
-	workflow, limits, err := o.workflow(strings.TrimSuffix(prefix, "/"))
-	if err != nil {
-		return snapshot{}, limits, err
-	}
 	tmp, err := os.MkdirTemp("", "gh-offload-*")
 	if err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, nil, err
 	}
 	defer os.RemoveAll(tmp)
 
 	index, err := g.git("rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, nil, err
 	}
 	g.index = filepath.Join(tmp, "index")
 	if data, err := os.ReadFile(index); err == nil {
 		if err := os.WriteFile(g.index, data, 0600); err != nil {
-			return snapshot{}, limits, err
+			return snapshot{}, nil, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return snapshot{}, limits, err
+		return snapshot{}, nil, err
 	}
 
 	untracked := map[string]bool{}
 	omitted, err := g.stage(untracked)
 	if err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, nil, err
+	}
+	modules, problems := g.checkSubmodules(".", "")
+	workflow, limits, err := o.workflow(strings.TrimSuffix(prefix, "/"), modules)
+	problems = append(problems, limits...)
+	if err != nil {
+		return snapshot{}, problems, err
 	}
 	oid, err := g.input(string(workflow), "hash-object", "-w", "--stdin")
 	if err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, problems, err
 	}
 	if _, err := g.git("update-index", "--add", "--cacheinfo", "100644,"+oid+","+workflowPath); err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, problems, err
 	}
 	tree, err := g.git("write-tree")
 	if err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, problems, err
 	}
 	parent, err := g.originParent()
 	if err != nil {
-		return snapshot{}, limits, err
+		return snapshot{}, problems, err
 	}
 	s := snapshot{tree: tree, parent: parent, omitted: omitted}
-	problems, err := s.check(g, o, untracked)
-	return s, append(limits, problems...), err
+	issues, err := s.check(g, o, untracked)
+	return s, append(problems, issues...), err
 }
 
 func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
@@ -110,7 +112,7 @@ func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
 		if meta[0] == 'S' || meta[0] >= 'a' && meta[0] <= 'z' {
 			hidden[path] = true
 		}
-		if strings.HasPrefix(meta[2:], "160000 ") && !modules[path] {
+		if strings.HasPrefix(meta[2:], "160000 ") && modules[path] == "" {
 			nested[path] = true
 		}
 		for dir := filepath.Dir(path); dir != "."; dir = filepath.Dir(dir) {
@@ -165,7 +167,7 @@ func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
 	return omitted, nil
 }
 
-func (g gitRepo) modulePaths() (map[string]bool, error) {
+func (g gitRepo) modulePaths() (map[string]string, error) {
 	if _, err := os.Stat(filepath.Join(g.dir, ".gitmodules")); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -173,11 +175,11 @@ func (g gitRepo) modulePaths() (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	modules := map[string]bool{}
+	modules := map[string]string{}
 	for entry := range strings.SplitSeq(settings, "\x00") {
 		key, value, _ := strings.Cut(entry, "\n")
 		if strings.HasPrefix(key, "submodule.") && strings.HasSuffix(key, ".path") {
-			modules[filepath.Clean(value)] = true
+			modules[filepath.Clean(value)] = strings.TrimSuffix(key, ".path")
 		}
 	}
 	return modules, nil
