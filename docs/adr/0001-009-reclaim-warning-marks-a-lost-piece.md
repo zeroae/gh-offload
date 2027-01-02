@@ -6,6 +6,8 @@ A piece is lost if it didn't pass and AWS's warning for its machine came before 
 
 The exit code alone misleads. Some reclaimed jobs end with "exit code 130", as if the command had failed, and a database beside the command may be stopped first, so that the command fails with an ordinary code such as 1.
 
+GitHub can also show a lost piece as cancelled, with "The operation was canceled.", seconds after the warning. So that annotation alone doesn't mean that somebody cancelled it.
+
 ## Considered Options
 
 - **Lost only if there is no exit code, or 130 after a warning.** Rejected: a test that fails because its database was being stopped would be reported as a real failure.

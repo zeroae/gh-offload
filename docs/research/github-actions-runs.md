@@ -101,6 +101,7 @@ Observed on 2027-01-01 in the history of private repos that use the runners, for
 - **The warning:** the runners put a failed check run `ci-runner / <job name>` on the commit, two minutes before AWS takes the machine. It turns neutral if the job still passes, which happened often.
 - **Usual end:** the job fails with "The self-hosted runner lost communication with the server" and lists no steps. In the 10 cases where both times were compared, that was 9 to 12 minutes after the warning.
 - **Other end:** the running step fails with "Process completed with exit code 130", like a command that failed. Seen twice, with full steps, both 2 minutes after the warning.
+- **Cancelled at once:** in an offload for [issue 15](https://github.com/zeroae/gh-offload/issues/15), two pieces on Fargate Spot ended 8 s after the warning. The step is `cancelled`, the annotation says "The operation was canceled.", and the job's conclusion is `failure`. Nobody had cancelled anything.
 - **No end:** the runners' runbook describes a job that stayed in progress for 15 minutes after its machine was gone. A re-run was refused, a cancel did nothing, and only a force-cancel of the whole run ended it.
 
 ## What stays after a branch is gone

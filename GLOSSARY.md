@@ -17,7 +17,7 @@ The temporary branch `offload/<id>` that carries one **Offload**'s **Snapshot**.
 _Avoid_: scratch branch, temp branch
 
 **Item**:
-One entry of the list that an **Offload** is split by, such as the name of a test group.
+One entry of the list that an **Offload** is split by, such as the name of a test group or a numbered share, `7/24`.
 _Avoid_: shard, argument
 
 **Piece**:

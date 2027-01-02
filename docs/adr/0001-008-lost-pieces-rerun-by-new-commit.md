@@ -15,7 +15,8 @@ To run pieces again, the command pushes a new commit to the same offload branch:
 
 ## Consequences
 
-- The shared build runs again for each new commit, because the artifact store hands out files only inside one run.
+- The shared build runs again for each new commit, because the artifact store hands out files only inside one run. In a mutation run that was 23 minutes and $0.15 for two lost pieces.
+- Tried once: the new run started while five pieces of the first one still ran, and both ended normally.
 - With nobody following, nothing is run again. `watch` on an offload that still runs takes this over. On one that has ended, it starts nothing and names the `retry` command.
 - Two followers can't start the same piece twice: both push on top of the same commit, and GitHub refuses the second push. The push must therefore never be forced.
 - `list`, `watch` and `cancel` have to gather all runs of an offload branch.
