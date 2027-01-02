@@ -23,6 +23,16 @@ type gitRepo struct {
 	index string
 }
 
+// Even when TMPDIR is in the working tree, concurrent Snapshots must
+// never stage one another's scratch files.
+func (g gitRepo) scratch() (string, error) {
+	dir, err := g.git("rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(dir, "gh-offload-*")
+}
+
 func (g gitRepo) command(args ...string) *exec.Cmd {
 	settings := []string{
 		"--no-replace-objects", "-c", "core.hooksPath=/dev/null",

@@ -392,6 +392,7 @@ func TestConcurrentOffloadsKeepUnpushedHistoryLocalWithoutAParent(t *testing.T) 
 	r.git("rm", ".env")
 	r.write("script", "echo hello")
 	r.commit("local removal")
+	t.Setenv("TMPDIR", r.dir)
 	r.git("update-ref", "-d", "refs/remotes/origin/main")
 	before := r.userState()
 	results := make(chan result, 3)
@@ -413,6 +414,9 @@ func TestConcurrentOffloadsKeepUnpushedHistoryLocalWithoutAParent(t *testing.T) 
 	for _, branch := range branches {
 		if parents := r.remote("show", "-s", "--format=%P", branch); parents != "" {
 			t.Errorf("%s sent history: %s", branch, parents)
+		}
+		if paths := r.remote("ls-tree", "-r", "--name-only", branch); paths != ".github/workflows/gh-offload.yml\nscript" {
+			t.Errorf("unexpected files in Snapshot: %s", paths)
 		}
 		if r.remote("show", branch+":script") != "echo hello" {
 			t.Errorf("%s lost working files", branch)
@@ -591,4 +595,51 @@ func TestRefusalEndsWithNoResult(t *testing.T) {
 	msg := r.refused("--", "true")
 	lines := strings.Split(strings.TrimSpace(msg), "\n")
 	contains(t, lines[len(lines)-1], "no result")
+}
+
+func TestRacyIndexEntryUsesTheWorkingFile(t *testing.T) {
+	r := newRepo(t)
+	r.git("config", "core.trustctime", "false")
+	r.git("config", "core.checkStat", "minimal")
+	r.write("limit", "1")
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	setTime := func(path string) {
+		if err := os.Chtimes(filepath.Join(r.dir, path), stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTime("limit")
+	r.git("clone", r.bare, "nested")
+	r.git("add", "limit", "nested")
+	setTime(".git/index")
+	r.write("limit", "2")
+	setTime("limit")
+	before := r.userState()
+	a := newActions(r)
+	got := invoke(r.dir, a, a.clock, "--", "cat", "limit")
+	if got.code != 0 || r.remote("show", a.sha+":limit") != "2" {
+		t.Fatalf("Snapshot missed a same-size edit at the index timestamp: %+v", got)
+	}
+	r.checkUserState(before)
+}
+
+func TestSparseCheckoutIncludesUntrackedFilesOutsideTheCone(t *testing.T) {
+	r := newRepo(t)
+	r.write("outside/old", "committed")
+	r.write("inside/source", "work")
+	r.commit("both folders")
+	r.git("sparse-checkout", "set", "inside")
+	r.write("outside/new", "untracked")
+	before := r.userState()
+	a := newActions(r)
+	got := invoke(r.dir, a, a.clock, "--", "true")
+	if got.code != 0 {
+		t.Fatalf("sparse checkout: %+v", got)
+	}
+	excludes(t, got.err, "left out")
+	contains(t, got.err, "1 of them untracked")
+	if r.remote("show", a.sha+":outside/new") != "untracked" || r.remote("show", a.sha+":outside/old") != "committed" {
+		t.Fatal("missing files outside the cone")
+	}
+	r.checkUserState(before)
 }

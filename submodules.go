@@ -47,7 +47,7 @@ func (g gitRepo) checkSubmodules(prefix, base string) ([]submodule, []string) {
 		}
 		// Check nested edits at their own paths. A different checked-out
 		// commit alone isn't a dirty working tree.
-		status, err := child.git("status", "--porcelain", "--ignore-submodules=all", "--untracked-files=all")
+		status, err := child.moduleStatus()
 		if err != nil {
 			problems = append(problems, path+" cannot be checked for edits. Check the submodule working tree.")
 		} else if status != "" {
@@ -81,6 +81,33 @@ func (g gitRepo) checkSubmodules(prefix, base string) ([]submodule, []string) {
 		problems = append(problems, nested...)
 	}
 	return checked, problems
+}
+
+func (g gitRepo) moduleStatus() (string, error) {
+	tracked, err := g.git("ls-files", "-v", "-z")
+	if err != nil {
+		return "", err
+	}
+	hidden := map[string]bool{}
+	for row := range strings.SplitSeq(tracked, "\x00") {
+		if meta, path, ok := strings.Cut(row, " "); ok && g.hiddenEditCandidate(meta, path) {
+			hidden[path] = true
+		}
+	}
+	if len(hidden) > 0 {
+		tmp, err := g.scratch()
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(tmp)
+		if _, err := g.copyIndex(tmp); err != nil {
+			return "", err
+		}
+		if err := g.reveal(hidden); err != nil {
+			return "", err
+		}
+	}
+	return g.git("status", "--porcelain", "--ignore-submodules=all", "--untracked-files=all")
 }
 
 // Git treats the parent repository itself as a directory, so ../other
@@ -119,7 +146,7 @@ func submoduleURL(address, base string) string {
 // Start each fetch in an empty object store. Local commits, URL rewrites,
 // credential helpers, HTTP headers and ~/.netrc must not help it succeed.
 func (g gitRepo) verifyCommit(address, sha string) string {
-	tmp, err := os.MkdirTemp("", "gh-offload-fetch-*")
+	tmp, err := g.scratch()
 	if err != nil {
 		return "cannot be checked. Check the temporary directory."
 	}

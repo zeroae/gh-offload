@@ -2,11 +2,13 @@ package main
 
 import (
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 type snapshot struct {
@@ -26,27 +28,18 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 	if err != nil {
 		return snapshot{}, nil, err
 	}
-	tmp, err := os.MkdirTemp("", "gh-offload-*")
+	tmp, err := g.scratch()
 	if err != nil {
 		return snapshot{}, nil, err
 	}
 	defer os.RemoveAll(tmp)
-
-	index, err := g.git("rev-parse", "--path-format=absolute", "--git-path", "index")
+	stamp, err := g.copyIndex(tmp)
 	if err != nil {
-		return snapshot{}, nil, err
-	}
-	g.index = filepath.Join(tmp, "index")
-	if data, err := os.ReadFile(index); err == nil {
-		if err := os.WriteFile(g.index, data, 0600); err != nil {
-			return snapshot{}, nil, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
 		return snapshot{}, nil, err
 	}
 
 	untracked := map[string]bool{}
-	omitted, err := g.stage(untracked)
+	omitted, err := g.stage(untracked, stamp)
 	if err != nil {
 		return snapshot{}, nil, err
 	}
@@ -76,7 +69,38 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 	return s, append(problems, issues...), err
 }
 
-func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
+// Git compares an entry's mtime with the index timestamp to decide
+// whether a same-size edit might have raced the last index write.
+func (g *gitRepo) copyIndex(tmp string) (time.Time, error) {
+	index, err := g.git("rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return time.Time{}, err
+	}
+	g.index = filepath.Join(tmp, "index")
+	src, err := os.Open(index)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return time.Time{}, err
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if err := os.WriteFile(g.index, data, 0600); err != nil {
+		return time.Time{}, err
+	}
+	stamp := info.ModTime()
+	return stamp, os.Chtimes(g.index, stamp, stamp)
+}
+
+func (g gitRepo) stage(untracked map[string]bool, stamp time.Time) ([]string, error) {
 	// Without --directory, Git lists an untracked repository or worktree
 	// with a trailing slash even when it has no commit to stage.
 	others, err := g.git("ls-files", "--others", "--exclude-standard", "-z")
@@ -109,7 +133,7 @@ func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
 		if !ok {
 			continue
 		}
-		if meta[0] == 'S' || meta[0] >= 'a' && meta[0] <= 'z' {
+		if g.hiddenEditCandidate(meta, path) {
 			hidden[path] = true
 		}
 		if strings.HasPrefix(meta[2:], "160000 ") && modules[path] == "" {
@@ -124,15 +148,20 @@ func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
 			}
 			if nested[dir] {
 				remove.WriteString(path + "\x00")
+				delete(hidden, path)
 				break
 			}
 		}
 		if nested[path] {
 			remove.WriteString(path + "\x00")
+			delete(hidden, path)
 		}
 	}
 	if remove.Len() > 0 {
 		if _, err := g.input(remove.String(), "update-index", "--force-remove", "-z", "--stdin"); err != nil {
+			return nil, err
+		}
+		if err := os.Chtimes(g.index, stamp, stamp); err != nil {
 			return nil, err
 		}
 	}
@@ -142,17 +171,14 @@ func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
 	for _, path := range omitted {
 		paths.WriteString(":(exclude,top,literal)" + path + "\x00")
 	}
-	if _, err = g.input(paths.String(), "add", "--all", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+	if _, err = g.input(paths.String(), "add", "--all", "--sparse", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
 		return nil, err
 	}
 	if len(hidden) > 0 {
 		// After staging, clear the flags only on our copy so Git can tell
 		// which of the hidden paths actually differ from the staged files.
-		names := strings.Join(slices.Sorted(maps.Keys(hidden)), "\x00") + "\x00"
-		for _, flag := range []string{"--no-skip-worktree", "--no-assume-unchanged"} {
-			if _, err := g.input(names, "update-index", flag, "-z", "--stdin"); err != nil {
-				return nil, err
-			}
+		if err := g.reveal(hidden); err != nil {
+			return nil, err
 		}
 		diff, err := g.git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
 		if err != nil {
@@ -183,4 +209,24 @@ func (g gitRepo) modulePaths() (map[string]string, error) {
 		}
 	}
 	return modules, nil
+}
+
+func (g gitRepo) hiddenEditCandidate(meta, path string) bool {
+	if meta[0] == 'S' || meta[0] == 's' {
+		// Absent skip-worktree entries are normal in a sparse checkout.
+		_, err := os.Lstat(filepath.Join(g.dir, path))
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	return meta[0] >= 'a' && meta[0] <= 'z'
+}
+
+// Only call on a private index.
+func (g gitRepo) reveal(hidden map[string]bool) error {
+	names := strings.Join(slices.Sorted(maps.Keys(hidden)), "\x00") + "\x00"
+	for _, flag := range []string{"--no-skip-worktree", "--no-assume-unchanged"} {
+		if _, err := g.input(names, "update-index", flag, "-z", "--stdin"); err != nil {
+			return err
+		}
+	}
+	return nil
 }

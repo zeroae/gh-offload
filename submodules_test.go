@@ -319,3 +319,17 @@ func TestUnreadableSubmoduleCommitDoesNotHideOtherRefusals(t *testing.T) {
 	msg := r.refused("--", "true")
 	contains(t, msg, "lib/nested", "check out a commit", "lib has edits", "--allow dev.env")
 }
+
+func TestHiddenSubmoduleEditsCannotBeReproduced(t *testing.T) {
+	r := newRepo(t)
+	m := r.addModule("lib", "outer", newRepo(t))
+	m.write("source", "base")
+	m.write("other", "unchanged")
+	m.commit("base")
+	m.git("update-index", "--assume-unchanged", "source")
+	m.git("update-index", "--skip-worktree", "other")
+	m.write("source", "hidden edit")
+	before := m.userState()
+	contains(t, r.refused("--", "true"), "lib has edits", "stash")
+	m.checkUserState(before)
+}
