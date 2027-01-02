@@ -268,6 +268,11 @@ windows used in the first 10 minutes saw a median delay of 13 to 14 seconds.
 Individual lines can take longer. Later lines can be a little over a minute
 behind. Some commands buffer output when they have no terminal.
 
+If a window is still missing after retries, gh offload checks the finished
+command's log. It skips lines whose order or masking it cannot verify and
+warns "output may be incomplete" on stderr. Later verified output still
+appears, and the command's exit code stays the same.
+
 If GitHub refuses the push for missing workflow scope, run
 gh auth refresh -s workflow. If no matching run appears within 2 minutes
 of the push or the workflow ends without jobs, there is no result (125).

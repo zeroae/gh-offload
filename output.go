@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"hash/maphash"
 	"io"
-	"iter"
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // The 124 timed windows are followed by wait and one final window.
@@ -28,116 +26,150 @@ type outputPosition struct {
 	records, commands, trailing int
 }
 
-type outputCursor struct {
-	outputPosition
-	resume string
-	prefix replayPrefix
-}
-
-// Keep one digest for all literal records and the positions of possible
-// omissions. Use only the masked records received from GitHub. No digest
-// or command text is published in a window position.
-type replayPrefix struct {
-	literals int
-	digest   maphash.Hash
-	commands []replayCommand
-}
-
-type replayCommand struct {
-	after              int
-	literal, rewritten uint64
-}
-
-func (p *outputCursor) advance(line string, replay bool) {
-	p.records++
-	line = strings.TrimSuffix(line, "\n")
-	if commandCandidate.MatchString(line) {
-		p.commands++
-		p.trailing++
-	} else {
-		p.trailing = 0
-	}
-	// Stop, resume and everything in between must appear literally.
-	// Compare the token as masked by GitHub in both logs.
-	trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
-	if p.resume != "" {
-		if trimmed == p.resume {
-			p.resume = ""
-		}
-	} else if len(trimmed) >= len(stopCommand) && strings.EqualFold(trimmed[:len(stopCommand)], stopCommand) {
-		p.resume = "::" + trimmed[len(stopCommand):] + "::"
-	} else if replay && p.trailing > 0 && p.prefix.command(line, trimmed) {
-		return
-	}
-	if replay {
-		p.prefix.literals++
-		p.prefix.digest.WriteString(line)
-		p.prefix.digest.WriteByte('\n')
-	}
-}
-
 const stopCommand = "::stop-commands::"
 
-// The runner can echo a command, consume it, or turn e.g. ::group::X
-// into ##[group]X. Require the same tag and payload for a rewrite.
-func (p *replayPrefix) command(line, trimmed string) bool {
-	rewritten := line
-	if body, ok := strings.CutPrefix(trimmed, "::"); ok && strings.Contains(body, "::") {
-		header, data, _ := strings.Cut(body, "::")
-		name, _, _ := strings.Cut(header, " ")
-		rewritten = "##[" + strings.ToLower(name) + "]" + data
-	} else if _, body, ok := strings.Cut(line, "##["); !ok || !strings.Contains(body, "]") {
-		return false
-	}
-	seed := p.digest.Seed()
-	p.commands = append(p.commands, replayCommand{p.literals, maphash.String(seed, line), maphash.String(seed, rewritten)})
-	return true
+// Only the replay knows which records were in the source. Keep the
+// ordinary output as one digest and retain possible commands in runs.
+// Both are local evidence from GitHub's already masked replay.
+type outputCursor struct {
+	outputPosition
+	ordinary maphash.Hash
+	blocks   []commandBlock
+	marker   string
+	rendered bool
 }
 
-// Consume the displayed prefix from its known start. Never search ahead
-// for a matching line: adjacent identical records are independent output.
-func (p *replayPrefix) matches(peek func() string, consume func()) bool {
-	var digest maphash.Hash
-	digest.SetSeed(p.digest.Seed())
-	for i := 0; i <= p.literals; i++ {
-		for len(p.commands) > 0 && p.commands[0].after == i {
-			command := p.commands[0]
-			p.commands = p.commands[1:]
-			sum := maphash.String(digest.Seed(), strings.TrimSuffix(peek(), "\n"))
-			if sum == command.literal || sum == command.rewritten {
-				consume()
-			} else if i == p.literals && peek() == "" {
-				// A missing trailing record could have been literal output,
-				// including during either form of command suspension.
-				return false
-			} else if i == p.literals && len(p.commands) == 0 && strings.HasPrefix(peek(), "##[") {
-				// An unexpected diagnostic after the last displayed
-				// command might be its rewrite, not part of the gap.
-				return false
+type commandBlock struct {
+	after int
+	lines []string
+}
+
+func (p *outputCursor) add(lines []byte) {
+	for line := range bytes.Lines(lines) {
+		p.records++
+		if commandCandidate.Match(line) {
+			if p.trailing == 0 {
+				p.blocks = append(p.blocks, commandBlock{after: p.records - 1 - p.commands})
+			}
+			block := &p.blocks[len(p.blocks)-1]
+			block.lines = append(block.lines, strings.TrimSuffix(string(line), "\n"))
+			p.commands++
+			p.trailing++
+		} else {
+			p.trailing = 0
+			p.ordinary.Write(bytes.TrimSuffix(line, []byte("\n")))
+			p.ordinary.WriteByte('\n')
+		}
+	}
+}
+
+// The enclosing ordinary records determine the range. Check for
+// contradictory evidence inside it, such as a different literal or an
+// unrelated diagnostic. No tag establishes a position or a record count.
+func (b commandBlock) check(log []string) (rendered, ok bool) {
+	seen := make(map[string]bool, len(b.lines))
+	for _, line := range b.lines {
+		seen[line] = true
+	}
+	for i, raw := range log {
+		line := strings.TrimSuffix(raw, "\n")
+		if seen[line] {
+			continue
+		}
+		rendered = true
+		if i > 0 && !commandCandidate.MatchString(line) {
+			continue // possible continuation, never replayed
+		}
+		tag, _, found := strings.Cut(line, "]")
+		if !found || !strings.HasPrefix(tag, "##[") {
+			return false, false
+		}
+		// Only a tag present in this block can belong to its rendering.
+		label := "::" + strings.ToLower(tag[3:])
+		found = false
+		for _, shown := range b.lines {
+			text := strings.ToLower(strings.TrimSpace(shown))
+			if strings.HasPrefix(text, label+"::") || strings.HasPrefix(text, label+" ") {
+				found = true
+				break
 			}
 		}
-		if i == p.literals {
-			break
+		if !found {
+			return false, false
 		}
-		line := peek()
-		if line == "" {
-			return false
-		}
-		// GitHub frames even an unterminated final record with a newline.
-		digest.WriteString(strings.TrimSuffix(line, "\n"))
-		digest.WriteByte('\n')
-		consume()
 	}
-	return digest.Sum64() == p.digest.Sum64()
+	return rendered, true
 }
 
-func (f *follower) writeWindow(lines []byte) error {
+// Verify the complete ordinary prefix from its known start. A known
+// right boundary also bounds untagged continuations of the last block.
+// Never search ahead for a matching literal among repeated records.
+func (p *outputCursor) match(log []string, limit int) (int, bool) {
+	var ordinary maphash.Hash
+	ordinary.SetSeed(p.ordinary.Seed())
+	offset, n := 0, 0
+	consume := func(until int) bool {
+		for n < until {
+			if offset >= len(log) || commandCandidate.MatchString(log[offset]) {
+				return false
+			}
+			ordinary.WriteString(strings.TrimSuffix(log[offset], "\n"))
+			ordinary.WriteByte('\n')
+			offset++
+			n++
+		}
+		return true
+	}
+	literals := p.records - p.commands
+	for i, block := range p.blocks {
+		if !consume(block.after) {
+			return 0, false
+		}
+		start := offset
+		switch {
+		case limit >= 0 && i == len(p.blocks)-1:
+			offset = limit - (literals - n)
+		case n == literals:
+			// At an open end the displayed records must actually be
+			// present, including literals during either suspension form.
+			for _, line := range block.lines {
+				if offset == len(log) || strings.TrimSuffix(log[offset], "\n") != line &&
+					!(len(block.lines) == 1 && offset+1 == len(log)) {
+					return 0, false
+				}
+				offset++
+			}
+		default:
+			for offset < len(log) && commandCandidate.MatchString(log[offset]) {
+				offset++
+			}
+		}
+		if offset < start || offset > len(log) || n == literals && offset == start {
+			return 0, false
+		}
+		changed, ok := block.check(log[start:offset])
+		if !ok {
+			return 0, false
+		}
+		p.rendered = p.rendered || changed
+	}
+	if !consume(literals) || ordinary.Sum64() != p.ordinary.Sum64() {
+		return 0, false
+	}
+	return offset, true
+}
+
+func (f *follower) writeWindow(window outputWindow) error {
+	lines := window.lines
+	if window.cut && window.marker != "" {
+		f.position.marker = window.marker
+	} else if len(lines) > 0 {
+		f.position.marker = ""
+	}
 	if err := f.writeOutput(lines); err != nil {
 		return err
 	}
-	for line := range bytes.Lines(lines) {
-		f.position.advance(string(line), true)
-	}
+	f.position.add(lines)
 	return nil
 }
 
@@ -189,7 +221,7 @@ func (f *follower) showWindows(p job) error {
 			continue
 		}
 		window := f.readWindow(p.ID, s)
-		if err := f.writeWindow(window.lines); err != nil {
+		if err := f.writeWindow(window); err != nil {
 			return err
 		}
 		f.gap = window.cut
@@ -214,116 +246,23 @@ func (f *follower) showWindows(p job) error {
 	return nil
 }
 
-// Open the command log on the first gap. Pull only up to the next
-// window's position (nil for EOF), sharing one stream across gaps.
-func (f *follower) commandLog(id int64, command jobStep) (fill func(*outputWindow) error, closeLog func()) {
-	var logErr error
-	next, stop := iter.Pull(func(yield func(string) bool) {
-		if command.Number == 0 {
-			logErr = errors.New("missing command conclusion")
-			return
-		}
-		logErr = f.streamStep(id, command, func(line string) error {
-			if !yield(line) {
-				return io.EOF
-			}
-			return nil
-		})
-	})
-	var pending string
-	peek := func() string {
-		if pending == "" {
-			pending, _ = next()
-		}
-		return pending
-	}
-	consume := func() { pending = "" }
-	failed := false
-	fill = func(window *outputWindow) error {
-		p := &f.position
-		// A later positioned window remains usable even when the
-		// command log is missing, truncated or cannot be aligned.
-		if window != nil {
-			if window.from.records <= p.records {
-				return nil
-			}
-			defer func() { p.outputPosition = window.from }()
-		}
-		if failed {
-			return nil
-		}
-		fail := func(reason string) error {
-			failed = true
-			stop()
-			if err := f.api.ctx.Err(); err != nil {
-				return err
-			}
-			fmt.Fprintln(f.stderr, "  output may be incomplete:", reason)
-			return nil
-		}
-		const missing = "cannot recover missing lines from the command step log"
-		const mismatch = "workflow commands left the command log out of alignment"
-		if !p.prefix.matches(peek, consume) {
-			if logErr != nil {
-				return fail(missing)
-			}
-			return fail(mismatch)
-		}
-		p.prefix = replayPrefix{}
-		for window == nil || p.records < window.from.records {
-			line := peek()
-			if line == "" {
-				if logErr != nil || window != nil {
-					return fail(missing)
-				}
-				break
-			}
-			if window != nil && !window.inGap(p, line) {
-				if commandCandidate.MatchString(line) {
-					// This could be a command from either side of the
-					// boundary. No later gap can safely reuse the cursor.
-					return fail(mismatch)
-				}
-				fmt.Fprintln(f.stderr, "  output may be incomplete: the command log omitted workflow commands")
-				break
-			}
-			if p.resume == "" && (p.trailing > 0 || window != nil && window.from.commands > p.commands) &&
-				strings.HasPrefix(line, "##[error]Unable to process command") {
-				return fail(mismatch)
-			}
-			if err := f.writeOutput([]byte(line)); err != nil {
-				return err
-			}
-			p.advance(line, false)
-			consume()
-		}
-		return nil
-	}
-	return fill, stop
+// Each positioned window bounds the preceding gap. Keep it until the
+// corresponding range of the command log has been checked on both sides.
+// A missing count of -1 means the remainder, with no known end position.
+type outputGap struct {
+	missing, commands, trailing int
+	lines                       []byte
+	count, right                int
+	marker                      string
 }
 
-// The window position bounds how many records may be absent. Once all
-// ordinary records are accounted for, only trailing candidates can still
-// belong to the gap. During suspension they are literal. Otherwise a
-// following ordinary record separates them from the next window.
-func (w *outputWindow) inGap(p *outputCursor, line string) bool {
-	if w.from.records-p.records > w.from.commands-p.commands {
-		return true
-	}
-	if w.from.trailing <= p.trailing || !commandCandidate.MatchString(line) {
-		return false
-	}
-	first, _, _ := bytes.Cut(w.lines, []byte("\n"))
-	return p.resume != "" || len(w.lines) > 0 && !commandCandidate.Match(first)
-}
-
-// Prefer the replay windows, which know the final line ending. A cut
-// write may overlap the next window if its position was not saved.
+// Prefer replay, which knows the last line ending. A cut write can
+// overlap the next window if the runner didn't save its position.
 func (f *follower) finishOutput(p job, command jobStep) error {
-	fill, closeLog := f.commandLog(p.ID, command)
-	defer closeLog()
 	interrupted := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
 	gap, last := f.gap, f.lastWindow
+	pos := f.position.outputPosition
+	var gaps []outputGap
 	for _, s := range p.Steps {
 		offset := s.Number - f.commandNumber
 		if s.Number <= last || offset > restOffset || offset == restOffset-1 {
@@ -340,7 +279,6 @@ func (f *follower) finishOutput(p job, command jobStep) error {
 			continue
 		}
 		if s.Conclusion == "skipped" {
-			// Cancellation can skip the remainder between timed windows.
 			gap = gap || final && interrupted
 			continue
 		}
@@ -348,33 +286,226 @@ func (f *follower) finishOutput(p job, command jobStep) error {
 		if err := f.api.ctx.Err(); err != nil {
 			return err
 		}
+		g := outputGap{right: -1}
 		if window.positioned {
-			if err := fill(&window); err != nil {
-				return err
+			from := window.from
+			if from.records > pos.records {
+				g.missing = from.records - pos.records
+				g.commands = from.commands - pos.commands
+				g.trailing = min(from.trailing, g.missing)
+				pos = from
 			}
-			for i := window.from.records; i < f.position.records && len(window.lines) > 0; i++ {
+			for i := from.records; i < pos.records && len(window.lines) > 0; i++ {
 				_, window.lines, _ = bytes.Cut(window.lines, []byte("\n"))
 			}
 		} else if gap && len(window.lines) > 0 {
-			// Without a position we can only use one source for the suffix.
-			before := f.position.records
-			if err := fill(nil); err != nil {
+			// An unpositioned replay cannot be spliced into a gap.
+			continue
+		}
+		if len(gaps) == 0 && g.missing == 0 {
+			if err := f.writeWindow(window); err != nil {
 				return err
 			}
-			if f.position.records > before && !interrupted {
-				return nil
+			pos = f.position.outputPosition
+		} else if g.missing > 0 || len(window.lines) > 0 {
+			g.lines = window.lines
+			if window.cut {
+				g.marker = window.marker
 			}
-		}
-		if err := f.writeWindow(window.lines); err != nil {
-			return err
+			for line := range bytes.Lines(g.lines) {
+				g.count++
+				pos.records++
+				if commandCandidate.Match(line) {
+					pos.commands++
+				}
+			}
+			gaps = append(gaps, g)
 		}
 		gap = window.cut
-		if final && gap && interrupted {
-			fmt.Fprintln(f.stderr, "  output may be incomplete: could not read the final window")
-		}
 	}
 	if (gap || last < f.commandNumber+restOffset) && (command.Number != 0 || last > f.commandNumber) {
-		return fill(nil)
+		gaps = append(gaps, outputGap{missing: -1, right: -1})
+	}
+	if len(gaps) == 0 {
+		return nil
+	}
+	return f.recoverOutput(p.ID, command, gaps)
+}
+
+// A cancelled command log can end before the last replay does.
+// Compare all available overlap and never look ahead for a match.
+func matchesWindow(log []string, start int, lines []byte) bool {
+	if start < 0 || start > len(log) {
+		return false
+	}
+	for line := range bytes.Lines(lines) {
+		if start == len(log) {
+			break
+		}
+		if strings.TrimSuffix(log[start], "\n") != strings.TrimSuffix(string(line), "\n") {
+			return false
+		}
+		start++
+	}
+	return true
+}
+
+// Agreement on length alone is insufficient: an omission and an
+// expansion can cancel. Check both counts and the trailing run against
+// the source. A tagged rendering is not proof of literal replay.
+func (g outputGap) literal(log []string, preceding string) bool {
+	if len(log) != g.missing {
+		return false
+	}
+	candidates, trailing := 0, 0
+	next, _, _ := bytes.Cut(g.lines, []byte("\n"))
+	for i, line := range log {
+		if commandCandidate.MatchString(line) {
+			// A later command might have changed masking. The command
+			// log alone cannot establish what the replay would show.
+			if line != preceding && strings.TrimSuffix(line, "\n") != string(next) &&
+				(i != 0 || g.commands != 1 || strings.HasPrefix(line, "##[")) {
+				return false
+			}
+			candidates++
+			trailing++
+		} else {
+			trailing = 0
+		}
+	}
+	return candidates == g.commands && trailing == g.trailing
+}
+
+// Verify the whole interval before releasing any part. A terminal gap
+// has no source count to distinguish a tag or a continuation from data.
+func (g outputGap) verified(log []string, left, right int, prefix *outputCursor) ([]string, bool) {
+	lines := log[left:min(right, len(log))]
+	if g.missing < 0 || g.commands == 0 {
+		for i, line := range lines {
+			if commandCandidate.MatchString(line) && !(i == 0 && strings.TrimSuffix(line, "\n") == prefix.marker) {
+				return nil, false
+			}
+		}
+		return lines, right <= len(log)
+	}
+	if g.commands < 0 || g.commands > g.missing || g.trailing > g.commands {
+		return nil, false
+	}
+	var preceding string
+	if prefix.trailing > 0 {
+		last := prefix.blocks[len(prefix.blocks)-1].lines
+		preceding = last[len(last)-1] + "\n"
+	}
+	if g.literal(lines, preceding) {
+		return lines, true
+	}
+	// A missing command might have rendered any number of records.
+	// With no trailing candidates, the last source record was ordinary.
+	if g.right >= 0 && g.trailing == 0 && len(lines) > 0 && !commandCandidate.MatchString(lines[len(lines)-1]) {
+		return lines[len(lines)-1:], false
+	}
+	return nil, false
+}
+
+// Work backwards through exact replay and ordinary gaps. Stop at the
+// first unknown rendering. A cancelled log may end before the replay.
+func boundGaps(log []string, gaps []outputGap) int {
+	end := len(log)
+	for i := len(gaps) - 1; i >= 0; i-- {
+		g := &gaps[i]
+		end -= g.count
+		if g.missing < 0 || !matchesWindow(log, end, g.lines) {
+			return -1
+		}
+		g.right = end
+		if g.commands != 0 {
+			return -1
+		}
+		end -= g.missing
+	}
+	return end
+}
+
+func (f *follower) recoverOutput(id int64, command jobStep, gaps []outputGap) error {
+	var log []string
+	var readErr error
+	if command.Number == 0 {
+		readErr = errors.New("missing command conclusion")
+	} else {
+		readErr = f.streamStep(id, command, func(line string) error {
+			log = append(log, line)
+			return nil
+		})
+	}
+	if err := f.api.ctx.Err(); err != nil {
+		return err
+	}
+	limit := -1
+	if readErr == nil {
+		limit = boundGaps(log, gaps)
+	}
+	prefix := &f.position
+	left, aligned := prefix.match(log, limit)
+
+	warn := readErr != nil
+	for i, g := range gaps {
+		right := g.right
+		if g.missing < 0 {
+			right = len(log)
+		} else if aligned && (g.commands == 0 || right < 0) {
+			right = left + g.missing
+		}
+		end := right + g.count
+		matched := matchesWindow(log, right, g.lines)
+		visible := outputCursor{marker: g.marker}
+		visible.add(g.lines)
+		if !matched && right >= 0 && right < len(log) {
+			length, ok := visible.match(log[right:], -1)
+			if ok {
+				matched, end = true, right+length
+			}
+		}
+		if prefix.rendered && g.right < 0 && left < len(log) {
+			// An ordinary-looking line can be a continuation of a
+			// rendered command. A repeated word cannot re-anchor it.
+			aligned, matched = false, false
+		}
+		if g.missing != 0 {
+			ok := aligned && right >= left && (right > len(log) || matched)
+			var lines []string
+			if f.commandNumber == 3 && g.missing < 0 && f.lastWindow == 3 {
+				// Older jobs with no replay have only the command log.
+				lines = log
+			} else if ok {
+				lines, ok = g.verified(log, left, right, prefix)
+			}
+			if !ok && g.commands > 0 && g.right < 0 {
+				// A continuation can look exactly like this window.
+				// Only an independent bound can establish its end.
+				matched = matched && i+1 < len(gaps) && gaps[i+1].right >= 0 &&
+					gaps[i+1].commands == 0 && end == gaps[i+1].right-gaps[i+1].missing
+			}
+			warn = warn || !ok
+			if prefix.records > 0 && (len(lines) > 0 || len(g.lines) > 0) && strings.HasSuffix(prefix.marker, "no-newline") {
+				if err := f.writeOutput([]byte("\n")); err != nil {
+					return err
+				}
+			}
+			for _, line := range lines {
+				if err := f.writeOutput([]byte(line)); err != nil {
+					return err
+				}
+			}
+		}
+		if err := f.writeOutput(g.lines); err != nil {
+			return err
+		}
+		prefix = &visible
+		aligned = matched && end <= len(log)
+		left = end
+	}
+	if warn {
+		fmt.Fprintln(f.stderr, "  output may be incomplete: cannot verify missing lines in the command step log")
 	}
 	return nil
 }
@@ -393,6 +524,7 @@ type outputWindow struct {
 	cut        bool
 	from       outputPosition
 	positioned bool
+	marker     string
 }
 
 // Compare whole records as replayed. A complete retry may tell us
@@ -486,6 +618,7 @@ func parseWindow(body []byte) (outputWindow, error) {
 		return window, nil
 	}
 	window.lines = lines
+	window.marker = last
 	return window, nil
 }
 

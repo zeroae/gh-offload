@@ -11,44 +11,56 @@ import (
 )
 
 func TestUnreadableWindowWaitsForTheFinishedCommandAndShowsOnlyUnseenLines(t *testing.T) {
-	r := newRepo(t)
-	w := &windowRun{actions: newActions(r), windows: []windowLog{
-		{10 * time.Second, windowAt(0, stamp+"::debug::detail\n"+stamp+"start\n")},
-		{10 * time.Second, windowAt(2, stamp+"::add-mask::***\n"+stamp+"same\n")},
-		{10 * time.Second, ""},
-		{10 * time.Second, windowAt(7, stamp+"later\n")},
-		{30 * time.Second, windowAt(8, stamp+"last")},
-	}}
-	// The command log omits workflow commands that replay shows literally.
-	const prefix = "::debug::detail\nstart\n::add-mask::***\nsame\n"
-	const tail = "same\n\x1b[31mred\x1b[0m\n::***::\nlater\nlast"
-	var out, stderr bytes.Buffer
-	attempts := 0
-	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		switch {
-		case strings.HasSuffix(req.URL.Path, "/steps/7/logs"):
-			attempts++
-			if attempts > 15 {
-				t.Fatal("window retries never stopped")
+	steps := pushedSteps(t, "true")
+	const first = "::debug::detail\nstart\n"
+	const second = "::add-mask::***\nsame\n"
+	const prefix = first + second
+	const ordinary = "same\n\x1b[31mred\x1b[0m\n"
+	const lookalike = "::***::\n"
+	for _, tc := range []struct {
+		name, missing, next, want string
+		warn                      bool
+	}{
+		{"ordinary gap", ordinary, lookalike + "later\n", prefix + ordinary + lookalike + "later\nlast", false},
+		{"unverified trailing command", ordinary + lookalike, "later\n", prefix + "later\nlast", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windows := replayWindows(t, steps, first, second, tc.missing, tc.next, "last")
+			r := newRepo(t)
+			w := &windowRun{actions: newActions(r), windows: []windowLog{
+				{10 * time.Second, windows[0]}, {10 * time.Second, windows[1]},
+				{10 * time.Second, ""},
+				{10 * time.Second, windows[3]}, {30 * time.Second, windows[4]},
+			}}
+			var out, stderr bytes.Buffer
+			attempts := 0
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/steps/7/logs"):
+					attempts++
+					if attempts > 15 {
+						t.Fatal("window retries never stopped")
+					}
+					return response(404, ""), nil
+				case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
+					if w.clock.Now().Sub(w.start) < 75*time.Second || out.String() != prefix {
+						t.Fatalf("at %s before command recovery, stdout %q", w.clock.Now().Sub(w.start), out.String())
+					}
+					return response(200, stamp+"##[group]Run test\n"+stamp+"##[endgroup]\n"+
+						stamp+"start\n"+stamp+"same\n"+stamp+"same\n\ufeff"+stamp+"\x1b[31mred\x1b[0m\n"+
+						stamp+"::***::\n"+stamp+"later\n"+stamp+"last"), nil
+				}
+				return w.RoundTrip(req)
+			})
+			code := run([]string{"--", "./test"}, r.dir, &out, &stderr, transport, w.clock)
+			if code != 0 || out.String() != tc.want || attempts < 2 || strings.Contains(stderr.String(), "output may be incomplete") != tc.warn {
+				t.Fatalf("after %d attempts, exit %d, output matches %t", attempts, code, out.String() == tc.want)
 			}
-			return response(404, ""), nil
-		case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
-			if w.clock.Now().Sub(w.start) < 75*time.Second || out.String() != prefix {
-				t.Fatalf("at %s before command recovery, stdout %q", w.clock.Now().Sub(w.start), out.String())
+			contains(t, stderr.String(), "exit 0 after")
+			if r.remote("for-each-ref", "refs/heads/offload/") != "" {
+				t.Fatal("left the completed Offload branch behind")
 			}
-			return response(200, stamp+"##[group]Run test\n"+stamp+"##[endgroup]\n"+
-				stamp+"start\n"+stamp+"same\n"+stamp+"same\n\ufeff"+stamp+"\x1b[31mred\x1b[0m\n"+
-				stamp+"::***::\n"+stamp+"later\n"+stamp+"last"), nil
-		}
-		return w.RoundTrip(req)
-	})
-	code := run([]string{"--", "./test"}, r.dir, &out, &stderr, transport, w.clock)
-	if code != 0 || out.String() != prefix+tail || attempts < 2 {
-		t.Fatalf("after %d attempts, got %d, stdout %q, stderr %q", attempts, code, out.String(), stderr.String())
-	}
-	contains(t, stderr.String(), "exit 0 after")
-	if r.remote("for-each-ref", "refs/heads/offload/") != "" {
-		t.Fatal("left the completed Offload branch behind")
+		})
 	}
 }
 
@@ -154,6 +166,7 @@ func TestTransientWindowFailuresResumeDuringThePiece(t *testing.T) {
 		}
 	}}
 	code := run([]string{"--", "./test"}, r.dir, &out, &stderr, transport, clock)
+	excludes(t, stderr.String(), "output may be incomplete")
 	if failedPolls != 2 || reads != 5 || shown.Before(resume) || shown.After(resume.Add(3*time.Second)) ||
 		code != 0 || out.String() != "same\nsame\ndone\n" {
 		t.Fatalf("after %d attempts, resumed at %s, got %d, stdout %q, stderr %q", reads, shown.Sub(w.start), code, out.String(), stderr.String())
@@ -640,14 +653,22 @@ func TestRemainderDoesNotWaitForPostJobCleanup(t *testing.T) {
 }
 
 func TestBrokenDownloadAtLiteralResumeStillNeedsRecovery(t *testing.T) {
-	for _, tail := range []string{"", "end\n"} {
-		t.Run("later="+strings.TrimSpace(tail), func(t *testing.T) {
+	for _, tc := range []struct{ name, prefix, suffix, tail string }{
+		{"first record", "", "", ""},
+		{"last window", "one\n", "", ""},
+		{"middle window", "one\n", "", "end\n"},
+		{"fragment last", "one\n", "no-newline", ""},
+		{"fragment middle", "one\n", "no-newline", "end\n"},
+	} {
+		tail := tc.tail
+		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo(t)
 			w := &windowRun{actions: newActions(r), windows: []windowLog{{10 * time.Second, ""}}}
 			if tail != "" {
-				w.windows = append(w.windows, windowLog{10 * time.Second, windowAt(3, tail)})
+				later := strings.Replace(windowAt(3, tail), "offload-from 3", "offload-from 3 1", 1)
+				w.windows = append(w.windows, windowLog{10 * time.Second, later})
 			}
-			const output = "one\n::***::\ntwo\n"
+			output := tc.prefix + "::***::" + tc.suffix + "\ntwo\n"
 			reads, fallback := 0, 0
 			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 				switch {
@@ -655,7 +676,7 @@ func TestBrokenDownloadAtLiteralResumeStillNeedsRecovery(t *testing.T) {
 					reads++
 					if reads == 1 {
 						// The literal looks like the masked closing marker.
-						res := response(200, "offload-from 0\n::stop-commands::***\none\n::***::\ntw")
+						res := response(200, "offload-from 0\n::stop-commands::***\n"+tc.prefix+"::***::"+tc.suffix+"\ntw")
 						res.Body = io.NopCloser(io.MultiReader(res.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
 						return res, nil
 					}

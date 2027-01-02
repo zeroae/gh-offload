@@ -52,7 +52,12 @@ the command finishes. In a trial with the shorter windows used in the
 first 10 minutes, the median delay was 13 to 14 seconds. Individual lines
 can take longer. Later windows can put a line a little over a minute
 behind. Some commands also buffer output when they have no terminal.
-The command's own step on GitHub keeps the complete log.
+You can also read the command's own step log on GitHub.
+
+If a window is still missing after retries, `gh offload` checks the finished
+command's log. It skips lines whose order or masking it cannot verify and
+warns `output may be incomplete` on stderr. Later verified output still
+appears, and the command's exit code stays the same.
 
 Use `gh offload --help` for Snapshot checks and file exceptions. Keep
 secrets out of arguments and `--env` values. Both go into the workflow.

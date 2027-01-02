@@ -524,7 +524,9 @@ func TestTwoSecondPieceDoesNotWaitForTheFirstWindow(t *testing.T) {
 
 func TestHelpExplainsWhenOutputAppears(t *testing.T) {
 	got := invoke(t.TempDir(), nil, &testClock{}, "--help")
-	contains(t, strings.Join(strings.Fields(got.out), " "), "while the command runs", "10 seconds", "30 seconds", "60 seconds", "13", "14 seconds", "median", "first 10 minutes", "over a minute", "buffer", "terminal")
+	help := strings.Join(strings.Fields(got.out), " ")
+	contains(t, help, "while the command runs", "10 seconds", "30 seconds", "60 seconds", "13", "14 seconds", "median", "first 10 minutes", "over a minute", "buffer", "terminal")
+	contains(t, help, "retries", "output may be incomplete", "stderr", "order or masking")
 	excludes(t, got.out, "After the run, stdout")
 }
 
