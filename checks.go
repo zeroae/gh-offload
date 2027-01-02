@@ -75,11 +75,11 @@ func commentsFor(ext string) commentSyntax {
 	case ".py", ".python":
 		return commentSyntax{line: "#", escapes: true, nested: "{"}
 	case ".yaml", ".yml":
-		return commentSyntax{line: "#", space: true, prose: true, stop: "|>"}
+		return commentSyntax{line: "#", space: true, prose: true, stop: "|>`"}
 	case ".ini":
-		return commentSyntax{line: "#", alternate: ";", space: true}
+		return commentSyntax{line: "#", alternate: ";", space: true, stop: "`"}
 	case ".js", ".ts", ".javascript":
-		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/", stop: "/"}
+		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/", stop: "/<"}
 	case ".c", ".h", ".java":
 		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/"}
 	case ".css":
@@ -129,14 +129,18 @@ func allowLines(path, body string) map[int]bool {
 	allowed := map[int]bool{}
 	syntax := commentsFor(ext)
 	apostrophes := syntax.prose && onlyContractions(body)
-	var quote string
 	fenced := false
 	line := 0
 	for text := range strings.SplitSeq(body, "\n") {
 		line++
-		if (ext == ".md" || ext == ".markdown") && quote == "" {
+		if ext == ".md" || ext == ".markdown" {
 			// Use the example's syntax inside a labeled Markdown fence.
-			if lang, ok := strings.CutPrefix(strings.TrimSpace(text), "```"); ok {
+			trimmed := strings.TrimLeft(text, " ")
+			if lang, ok := strings.CutPrefix(trimmed, "```"); ok {
+				if len(text)-len(trimmed) > 3 {
+					return allowed // Indented code, not a fence.
+				}
+				lang = strings.Trim(lang, " \t\r")
 				if fenced && lang == "" {
 					syntax = commentsFor(ext)
 				} else if !fenced && lang != "" {
@@ -151,41 +155,44 @@ func allowLines(path, body string) map[int]bool {
 		if syntax == (commentSyntax{}) {
 			return allowed
 		}
+		var quote byte
 		for i := 0; i < len(text); i++ {
 			c, rest := text[i], text[i:]
-			if c == '\\' && quote != "" && syntax.escapes {
+			if c == '\\' && quote != 0 && syntax.escapes {
 				i++
 				continue
 			}
 			if c == '\\' || strings.HasPrefix(rest, "${") || strings.HasPrefix(rest, "$(") {
 				return allowed // Escapes and nested expressions vary by dialect.
 			}
-			if quote != "" {
+			if quote != 0 {
 				if syntax.nested != "" && strings.HasPrefix(rest, syntax.nested) {
 					return allowed
 				}
-				if strings.HasPrefix(rest, quote) {
-					i += len(quote) - 1
-					quote = ""
+				if c == quote {
+					quote = 0
 				}
-				continue
-			}
-			if syntax.open != "" && strings.HasPrefix(rest, syntax.open) {
-				comment, after, closed := strings.Cut(rest[len(syntax.open):], syntax.close)
-				if !closed || strings.Contains(comment, syntax.open) {
-					return allowed
-				}
-				if marker.MatchString(comment) {
-					allowed[line] = true
-				}
-				i = len(text) - len(after) - 1
 				continue
 			}
 			if syntax.line == "--" && strings.HasPrefix(rest, "--[") {
 				return allowed // Lua long comment
 			}
-			if syntax.startsLineComment(text, i) {
-				if marker.MatchString(rest) {
+			block := syntax.open != "" && strings.HasPrefix(rest, syntax.open)
+			if block || syntax.startsLineComment(text, i) {
+				// Only accept trailing comments. A quote in the apparent
+				// comment could be the end of the value containing it.
+				if strings.ContainsAny(rest, "'\"`") {
+					return allowed
+				}
+				comment := rest
+				if block {
+					body, after, closed := strings.Cut(rest[len(syntax.open):], syntax.close)
+					if !closed || strings.TrimSpace(after) != "" || strings.Contains(body, syntax.open) {
+						return allowed
+					}
+					comment = body
+				}
+				if marker.MatchString(comment) {
 					allowed[line] = true
 				}
 				break
@@ -193,24 +200,29 @@ func allowLines(path, body string) map[int]bool {
 			if strings.ContainsRune(syntax.stop, rune(c)) {
 				return allowed
 			}
-			if c == '\'' && syntax.prose {
-				if apostrophes {
-					continue
-				}
-				if i > 0 && !strings.ContainsRune(" \t", rune(text[i-1])) {
-					return allowed // A possessive or a string prefix is ambiguous.
-				}
+			if c == '\'' && syntax.prose && apostrophes {
+				continue
 			}
 			if c == '\'' || c == '"' || c == '`' {
-				if strings.HasPrefix(rest, "``") {
+				if syntax.prose {
+					// In prose, a quote may be punctuation. Only recognize
+					// a quoted field at the start of a line or after a label.
+					prefix := strings.TrimSpace(text[:i])
+					if prefix != "" && !strings.HasSuffix(prefix, ":") && prefix != "-" {
+						return allowed
+					}
+				}
+				// Repeated quotes can escape, concatenate or open a literal.
+				if strings.HasPrefix(rest, "``") || len(rest) >= 3 && rest[1] == c && rest[2] == c {
 					return allowed
 				}
-				quote = rest[:1]
-				if len(rest) >= 3 && rest[1] == c && rest[2] == c {
-					quote = rest[:3]
-					i += 2
-				}
+				quote = c
 			}
+		}
+		// A stray quote may be punctuation. Never guess where it
+		// closes on a later line and resume scanning in quoted data.
+		if quote != 0 {
+			return allowed
 		}
 	}
 	return allowed

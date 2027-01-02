@@ -51,16 +51,22 @@ secrets out of arguments and `--env` values. Both go into the workflow.
 
 For a false positive in a test fixture, put `betterleaks:allow` in a
 comment on the same line as the value. Explanations can go before or
-after the marker. Go files use Go comment syntax. For other files the
-command recognizes a limited set of trailing comments, including `#` in
-shell scripts, Python and YAML, `//` and `/* … */` in JavaScript, `--` in
-SQL and Lua, `;` in INI and `<!-- … -->` in Markdown. In plain text
-(`.txt`), separate `#` or `//` from the value with whitespace.
+after the marker. Go files use Go comment syntax. In other supported
+formats, use a simple trailing comment without quotes.
 
-A marker inside a quoted value gives no exception. If the command cannot
-tell where data ends, for example at a shell here document, it stops
-recognizing exceptions for the rest of that file. JSON, JSONL, NDJSON,
-the generated workflow and unknown formats have no line exceptions.
+- Use `#` in shell scripts, Python and YAML, `#` or `;` in INI, and
+  `#` or `//` in plain text (`.txt`). Separate the comment with whitespace.
+- Use `//` in C, Java, JavaScript and TypeScript, and `--` in SQL and Lua.
+  A single-line `/* … */` also works in those languages except Lua, and in CSS.
+- Use `<!-- … -->` in HTML and Markdown. Simple Markdown fences with three
+  backticks and a language label use that language's comment syntax.
+
+A marker inside a quoted value gives no exception. Ambiguous syntax can
+stop line exceptions for the rest of the file. Examples include multiline
+or repeated quotes, quotes in prose outside a labeled value, shell here
+documents and substitutions, braces in Python strings, JavaScript division
+and multiline block comments. JSON, JSONL, NDJSON, the generated workflow
+and unsupported formats such as TOML, Ruby and Rust have no line exceptions.
 Use `--allow <path>` only after checking the whole file.
 
 ## Choose a runner and time limit

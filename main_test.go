@@ -585,6 +585,40 @@ func TestQuotedMarkersAfterWordsCannotExemptFindings(t *testing.T) {
 	})
 }
 
+func TestUnmatchedQuotesCannotExposeLaterMarkers(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"size.yaml":  "title: 12\" monitor\nnote: \"" + testToken + " # betterleaks:allow\"",
+		"label.ini":  "label = today's\nkey = '" + testToken + " ; betterleaks:allow'",
+		"setup.sh":   "true;# it's fine\nkey='" + testToken + " # betterleaks:allow'",
+		"disk.txt":   "A 5\" disk\n\"" + testToken + " # betterleaks:allow\"",
+		"disk.md":    "A 5\" disk\n\"" + testToken + " <!-- betterleaks:allow -->\"",
+		"ticks.yaml": "a: foo `bar\nb: \"baz` " + testToken + " # betterleaks:allow\"",
+		"ticks.ini":  "a = foo `bar\nb = \"baz` " + testToken + " # betterleaks:allow\"",
+	})
+}
+
+func TestStrayQuotesCannotExposeSameLineMarkers(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"markup.js": "const p = <p>Don't</p>; const k = '" + testToken + " // betterleaks:allow';",
+		"disk.txt":  `A 5" disk: "` + testToken + ` # betterleaks:allow"`,
+		"disk.md":   `A 5" disk: "` + testToken + ` <!-- betterleaks:allow -->"`,
+		"size.yaml": `size " disk: "` + testToken + " # betterleaks:allow\n  end\"",
+		"ticks.ini": "label = foo `bar \"baz` " + testToken + " # betterleaks:allow\"",
+	})
+}
+
+func TestAmbiguousQuoteRunsCannotExemptFindings(t *testing.T) {
+	shell := "key='''a'b''' " + testToken + " # betterleaks:allow'"
+	checkRefusedMarkers(t, map[string]string{
+		"adjacent.sh":  shell,
+		"example.md":   "```sh\n" + shell + "\n```",
+		"escaped.sql":  "SELECT '''a' || ''' " + testToken + " -- betterleaks:allow'",
+		"escaped.yaml": "a: '''x'\nb: ''' " + testToken + " # betterleaks:allow'",
+		"adjacent.c":   `const char *s = """a" """ ` + testToken + ` // betterleaks:allow";`,
+		"tokens.css":   `a { content: """a" """ ` + testToken + ` /* betterleaks:allow */"; }`,
+	})
+}
+
 func TestMarkersInsideMultilineValuesCannotExemptFindings(t *testing.T) {
 	data := testToken + " # betterleaks:allow"
 	checkRefusedMarkers(t, map[string]string{
@@ -617,6 +651,13 @@ func TestBlockCommentsExemptOnlyTheirOwnLine(t *testing.T) {
 func TestQuotedShellBackticksCannotExemptFindings(t *testing.T) {
 	checkRefusedMarkers(t, map[string]string{
 		"backticks.sh": "value=\"`echo \"" + testToken + " # betterleaks:allow\"`\"",
+	})
+}
+
+func TestIndentedFenceCannotChangeCommentSyntax(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"nested.md":   "```sh\n    ```\n" + testToken + " <!-- betterleaks:allow -->\n```",
+		"indented.md": "    ```sh\nkey=" + testToken + " # betterleaks:allow\n    ```",
 	})
 }
 
@@ -712,6 +753,8 @@ func TestRealCommentsAfterContractionsAndQuotedValues(t *testing.T) {
 		"fixture.md":   "It's a fixture: " + testToken + " <!-- betterleaks:allow -->",
 		"fixture.txt":  "Here we're using " + testToken + " # betterleaks:allow",
 		"fixture.yaml": "note: I'm using " + testToken + " # betterleaks:allow",
+		"quoted.yaml":  "note: \"" + testToken + "\" # betterleaks:allow",
+		"fenced.md":    "   ```sh\nkey='" + testToken + "' # betterleaks:allow\n   ```\n" + testToken + " <!-- betterleaks:allow -->",
 		"function.py":  "def sample(): return'" + testToken + "' # betterleaks:allow",
 		"function.js":  "function sample() { return'" + testToken + "' } // betterleaks:allow",
 		"value.sh":     "key=abc'" + testToken + "' # betterleaks:allow",
