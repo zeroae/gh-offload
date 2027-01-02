@@ -39,11 +39,19 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 	}
 
 	untracked := map[string]bool{}
-	omitted, err := g.stage(untracked, stamp)
-	if err != nil {
-		return snapshot{}, nil, err
+	paths, configErr := g.modulePaths()
+	var problems []string
+	if configErr != nil {
+		problems = append(problems, ".gitmodules cannot be read. Check the submodule configuration.")
 	}
-	modules, problems := g.checkSubmodules(".", "")
+	omitted, err := g.stage(untracked, stamp, paths)
+	if err != nil {
+		return snapshot{}, problems, err
+	}
+	var modules []submodule
+	if len(paths) > 0 {
+		modules, problems = g.checkSubmodules(".", "")
+	}
 	workflow, limits, err := o.workflow(strings.TrimSuffix(prefix, "/"), modules)
 	problems = append(problems, limits...)
 	if err != nil {
@@ -100,7 +108,7 @@ func (g *gitRepo) copyIndex(tmp string) (time.Time, error) {
 	return stamp, os.Chtimes(g.index, stamp, stamp)
 }
 
-func (g gitRepo) stage(untracked map[string]bool, stamp time.Time) ([]string, error) {
+func (g gitRepo) stage(untracked map[string]bool, stamp time.Time, modules map[string]string) ([]string, error) {
 	// Without --directory, Git lists an untracked repository or worktree
 	// with a trailing slash even when it has no commit to stage.
 	others, err := g.git("ls-files", "--others", "--exclude-standard", "-z")
@@ -118,10 +126,6 @@ func (g gitRepo) stage(untracked map[string]bool, stamp time.Time) ([]string, er
 	// A previously staged repository is a gitlink. A directory may
 	// also have become a separate repository after its files were staged.
 	tracked, err := g.git("ls-files", "--stage", "-v", "-z")
-	if err != nil {
-		return nil, err
-	}
-	modules, err := g.modulePaths()
 	if err != nil {
 		return nil, err
 	}

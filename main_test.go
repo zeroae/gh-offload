@@ -541,3 +541,29 @@ func TestGitFailureNamesFileWithoutEchoingFilterOutput(t *testing.T) {
 	contains(t, msg, "broken", "clean filter", "Check")
 	excludes(t, msg, "private-detail")
 }
+
+func TestDistributedLFSAttributesSurviveLocalOverrides(t *testing.T) {
+	r := newRepo(t)
+	r.write(".gitattributes", "*.data filter=lfs\n")
+	r.write(".git/info/attributes", "*.data -filter\n")
+	r.write("blob.data", "looks ordinary")
+	contains(t, r.refused("--allow", "blob.data", "--", "true"), "blob.data uses Git LFS")
+}
+
+func TestAnAllowMarkerInsideDataIsNotAComment(t *testing.T) {
+	r := newRepo(t)
+	r.write("sample.json", `{"data":"`+testToken+`","note":"# betterleaks:allow"}`)
+	r.write("other.txt", testToken+" betterleaks:allow")
+	r.write("sample.go", "const value = \""+testToken+" // betterleaks:allow\"")
+	msg := r.refused("--", "true")
+	contains(t, msg, "sample.json", "other.txt", "sample.go")
+	excludes(t, msg, testToken)
+}
+
+func TestMalformedGitmodulesDoesNotHideOtherRefusals(t *testing.T) {
+	r := newRepo(t)
+	r.write(".gitmodules", "<<<<<<< HEAD\n=======\n>>>>>>> topic\n")
+	r.write(".env", "local")
+	msg := r.refused("--", "true")
+	contains(t, msg, ".gitmodules", "submodule configuration", "--allow .env")
+}
