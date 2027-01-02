@@ -15,7 +15,7 @@ Every piece of a preset gets the same machine and services. The command needs to
 
 ## Consequences
 
-- An older version of the command refuses a file that uses a newer key. The message must say that an upgrade may help.
+- An older version of the command refuses a file that uses a newer key. The message names the upgrade when a newer release exists, and otherwise only calls the key unknown ([ADR-0001-011](0001-011-old-major-version-refuses-to-start.md)).
 - `gh offload <name>` runs a preset, so a preset can't have the name of a subcommand. Each new subcommand may take a name that a repo already uses.
 - Two presets for one suite each run the shared build.
 - `env` is set for the whole job, as on GitHub, so the setup steps see it too.
