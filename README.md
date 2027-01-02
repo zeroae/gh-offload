@@ -61,6 +61,8 @@ on that line and for the rest of the file.
   In YAML, leave a space after the list dash and the key's colon, as in
   `- example.org/name: "sample"`.
 - Use `//` in C, Java, JavaScript and TypeScript, and `--` in SQL and Lua.
+  In Java files and `java` fences, `\u` stops recognition on that line and
+  for the rest of the file, even inside comments or strings.
   In SQL, leave a space after `--` or recognition stops. Lines of dashes
   alone are fine.
   A single-line `/* … */` also works in those languages except Lua, and in CSS.

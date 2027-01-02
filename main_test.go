@@ -650,6 +650,17 @@ func TestUnusualLineBreaksCannotHideOpeningQuotes(t *testing.T) {
 	})
 }
 
+func TestJavaUnicodeEscapesStopLineExceptions(t *testing.T) {
+	block := `// note \u000a String value = """
+` + testToken + ` // betterleaks:allow
+""";`
+	checkRefusedMarkers(t, map[string]string{
+		"block.java":  block,
+		"example.md":  "```java\n" + block + "\n```",
+		"quoted.java": `String value = "\u0061 ` + testToken + `"; // betterleaks:allow`,
+	})
+}
+
 func TestMarkersInsideMultilineValuesCannotExemptFindings(t *testing.T) {
 	data := testToken + " # betterleaks:allow"
 	checkRefusedMarkers(t, map[string]string{
@@ -789,6 +800,8 @@ func TestRealCommentsAfterContractionsAndQuotedValues(t *testing.T) {
 		"comment.sh":   "  # Don't edit this file\nkey=" + testToken + " # betterleaks:allow",
 		"comment.yaml": "# Set \"key\" first\nkey: '" + testToken + "' # betterleaks:allow",
 		"comment.js":   "// Don't edit\r\nlet key = '" + testToken + "'; // betterleaks:allow",
+		"comment.java": `String value = "` + testToken + `"; // betterleaks:allow`,
+		"escape.js":    `const value = "\u0061 ` + testToken + `"; // betterleaks:allow`,
 		"comment.sql":  "-- Don't edit\n--------\nSELECT N'" + testToken + "' -- betterleaks:allow",
 		"comment.lua":  "--Don't edit\nkey = '" + testToken + "' --betterleaks:allow",
 		"quoted.py":    "key = 'it\\'s " + testToken + "' # betterleaks:allow",

@@ -155,6 +155,10 @@ func allowLines(path, body string) map[int]bool {
 		if strings.ContainsAny(text, "\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029") {
 			return allowed
 		}
+		// Java translates Unicode escapes before recognizing comments and quotes.
+		if strings.Contains(text, `\u`) && syntax == commentsFor(".java") {
+			return allowed
+		}
 		if syntax == (commentSyntax{}) {
 			return allowed // An unsupported fence may contain literal backticks.
 		}
