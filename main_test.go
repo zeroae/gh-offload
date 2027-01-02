@@ -555,8 +555,9 @@ func TestAnAllowMarkerInsideDataIsNotAComment(t *testing.T) {
 	r.write("sample.json", `{"data":"`+testToken+`","note":"# betterleaks:allow"}`)
 	r.write("other.txt", testToken+" betterleaks:allow")
 	r.write("sample.go", "const value = \""+testToken+" // betterleaks:allow\"")
+	r.write("raw.go", "const value = `\n"+testToken+" // betterleaks:allow\n`")
 	msg := r.refused("--", "true")
-	contains(t, msg, "sample.json", "other.txt", "sample.go")
+	contains(t, msg, "sample.json", "other.txt", "sample.go", "raw.go")
 	excludes(t, msg, testToken)
 }
 
@@ -602,4 +603,16 @@ func TestRewriteChangedDuringPreparationCannotRedirectThePush(t *testing.T) {
 	}
 	contains(t, got.err, "origin", "push URL", "rewrites")
 	excludes(t, got.err, "other/example")
+}
+
+func TestAllowMarkerAnywhereInATrailingComment(t *testing.T) {
+	r := newRepo(t)
+	r.write("fixture.go", "const sample = \""+testToken+"\"// don't remove, betterleaks:allow")
+	r.write("fixture.ini", "sample="+testToken+" ; betterleaks:allow")
+	r.write("fixture.js", "let x = \""+testToken+"\";// betterleaks:allow")
+	r.write("notes.txt", "don't use "+testToken+" ## test fixture, betterleaks:allow")
+	r.write("blocked.txt", testToken)
+	msg := r.refused("--", "true")
+	contains(t, msg, "blocked.txt")
+	excludes(t, msg, "fixture.", "notes.txt", testToken)
 }

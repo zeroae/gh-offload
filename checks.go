@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	goscanner "go/scanner"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,31 +31,92 @@ var scanner = sync.OnceValues(func() (*detect.Detector, error) {
 	return d, nil
 })
 
-var allowLine = regexp.MustCompile(`(?:^|[ \t])(?:#|//|--|/\*|<!--)[ \t]*betterleaks:allow\b`)
+var marker = regexp.MustCompile(`\bbetterleaks:allow\b`)
 
-func allowComment(path, line string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".json", ".jsonl", ".ndjson":
-		return false
-	}
-	match := allowLine.FindStringIndex(line)
-	if match == nil {
-		return false
-	}
-	// A comment delimiter inside a quoted value is ordinary data.
-	var quote byte
-	for i := 0; i < match[0]; i++ {
-		if quote != 0 {
-			if line[i] == '\\' {
-				i++
-			} else if line[i] == quote {
-				quote = 0
+// Scan the whole source so a comment delimiter in a multiline raw
+// string cannot exempt a finding. Use physical lines even with //line.
+func goAllowLines(body string) map[int]bool {
+	allowed := map[int]bool{}
+	file := token.NewFileSet().AddFile("", -1, len(body))
+	var scan goscanner.Scanner
+	scan.Init(file, []byte(body), func(token.Position, string) {}, goscanner.ScanComments)
+	for {
+		pos, kind, literal := scan.Scan()
+		if kind == token.EOF {
+			return allowed
+		}
+		if kind == token.COMMENT {
+			line := file.PositionFor(pos, false).Line
+			for text := range strings.SplitSeq(literal, "\n") {
+				if marker.MatchString(text) {
+					allowed[line] = true
+				}
+				line++
 			}
-		} else if line[i] == '"' || line[i] == '\'' || line[i] == '`' {
-			quote = line[i]
 		}
 	}
-	return quote == 0
+}
+
+// Outside Go, recognize common trailing comments conservatively. A
+// backtick string can span lines. A delimiter in quoted data is literal.
+func allowLines(path, body string) map[int]bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if path == workflowPath || !strings.Contains(body, "betterleaks:allow") {
+		return nil
+	}
+	switch ext {
+	case ".go":
+		return goAllowLines(body)
+	case ".json", ".jsonl", ".ndjson":
+		return nil
+	}
+	allowed := map[int]bool{}
+	var quote byte
+	line := 0
+	for text := range strings.SplitSeq(body, "\n") {
+		line++
+		for i := 0; i < len(text); i++ {
+			c := text[i]
+			if quote != 0 {
+				if c == '\\' {
+					i++
+				} else if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '\'' && i > 0 && i+1 < len(text) && isLetter(text[i-1]) && isLetter(text[i+1]) {
+				continue // apostrophe in a word
+			}
+			if c == '\'' || c == '"' || c == '`' {
+				quote = c
+				continue
+			}
+			if i > 0 && !strings.ContainsRune(" \t;'\"`)]}", rune(text[i-1])) {
+				continue
+			}
+			rest := text[i:]
+			switch {
+			case c == '#', c == ';' && ext == ".ini", strings.HasPrefix(rest, "//"), strings.HasPrefix(rest, "--"):
+			case strings.HasPrefix(rest, "/*"):
+				rest, _, _ = strings.Cut(rest, "*/")
+			case strings.HasPrefix(rest, "<!--"):
+				rest, _, _ = strings.Cut(rest, "-->")
+			default:
+				continue
+			}
+			allowed[line] = marker.MatchString(rest)
+			break
+		}
+		if quote != '`' {
+			quote = 0
+		}
+	}
+	return allowed
+}
+
+func isLetter(b byte) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]string, error) {
@@ -143,8 +206,13 @@ func (g gitRepo) checkFiles(tree, prefix string, check func(string) bool) ([]blo
 		if lfsPointer.MatchString(body) {
 			problems = append(problems, lfsProblem(filepath.Join(prefix, f.path)))
 		} else if check(f.path) {
-			for _, finding := range d.DetectString(body) {
-				if f.path != workflowPath && finding.StartLine == finding.EndLine && allowComment(f.path, finding.Line) {
+			findings := d.DetectString(body)
+			if len(findings) == 0 {
+				return
+			}
+			allowed := allowLines(f.path, body)
+			for _, finding := range findings {
+				if finding.StartLine == finding.EndLine && allowed[finding.StartLine] {
 					continue
 				}
 				problems = append(problems, fmt.Sprintf("%s looks like it holds a secret (line %d).%s", f.path, finding.StartLine, fileRemedy(f.path)))

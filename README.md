@@ -47,6 +47,14 @@ why on the last line.
 Use `gh offload --help` for Snapshot checks and file exceptions. Keep
 secrets out of arguments and `--env` values. Both go into the workflow.
 
+For a false positive in a test fixture, put `betterleaks:allow` in a
+comment on the same line as the value. Explanations can go before or
+after the marker. Go files use Go comment syntax. For other files the
+command recognizes common trailing comments starting with `#`, `//`,
+`--`, `/*`, `<!--` and, in INI files, `;`. This is a best-effort check.
+JSON, JSONL, NDJSON and the generated workflow have no line exceptions.
+For other syntax use `--allow <path>` after checking the whole file.
+
 ## Choose a runner and time limit
 
 The default is Fargate Spot with 4 vCPUs and your workstation's architecture.
