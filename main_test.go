@@ -350,7 +350,8 @@ func TestHiddenEditsStayLocalAndUserStateIsIntact(t *testing.T) {
 func TestEveryCommandAndEnvironmentInputIsChecked(t *testing.T) {
 	r := newRepo(t)
 	r.write("other.env", "")
-	msg := r.refused("--env", "FIRST="+testToken, "--env", "FIRST=clean", "--env=SECOND="+testToken, "--", "tool", testToken, "--value="+testToken)
+	msg := r.refused("--env", "FIRST="+testToken, "--capacity", "spot", "--cpu", "8", "--arch", "arm64", "--timeout", "15",
+		"--env", "FIRST=clean", "--env=SECOND="+testToken, "--", "tool", testToken, "--value="+testToken)
 	contains(t, msg, "--env FIRST", "--env SECOND", "argument 2", "argument 3", "secret", "--allow .github/workflows/gh-offload.yml", "--allow other.env")
 	excludes(t, msg, testToken)
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -72,6 +73,8 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 	}
 }
 
+var errTimedOut = errors.New("timed out")
+
 func (f *follower) result(p job) (int, error) {
 	for _, s := range p.Steps {
 		if s.Name != "offload" {
@@ -80,15 +83,24 @@ func (f *follower) result(p job) (int, error) {
 			}
 			continue
 		}
-		if s.Conclusion != "success" && s.Conclusion != "failure" {
+		// A timeout can cancel the command step. Cancellation alone
+		// doesn't tell us whether the Piece reached its limit.
+		timedOut := p.Conclusion == "timed_out"
+		if s.Conclusion == "skipped" || !timedOut && s.Conclusion != "success" && s.Conclusion != "failure" {
 			break
 		}
 		log, err := f.api.stepLog(p.ID, s.Number, f.clock)
-		if err != nil {
-			return 125, err
+		if err == nil {
+			defer log.Close()
+			err = printLog(f.stdout, log, s.Conclusion != "success")
 		}
-		defer log.Close()
-		if err := printLog(f.stdout, log, s.Conclusion == "failure"); err != nil {
+		if timedOut {
+			if err != nil {
+				fmt.Fprintln(f.stderr, " ", err)
+			}
+			return 124, errTimedOut
+		}
+		if err != nil {
 			return 125, err
 		}
 		if s.Conclusion == "success" {
@@ -137,9 +149,12 @@ func printLog(w io.Writer, body io.Reader, failed bool) error {
 		} else {
 			// Only the final runner diagnostic belongs to a failed step.
 			// Identical lines in command output must survive.
-			if msg, ok := strings.CutPrefix(line, "##[error]"); failed && ok && exitMessage.MatchString(strings.TrimRight(msg, "\r\n")) {
-				if _, next := r.Peek(1); next == io.EOF {
-					return nil
+			if msg, ok := strings.CutPrefix(line, "##[error]"); failed && ok {
+				msg = strings.TrimRight(msg, "\r\n")
+				if exitMessage.MatchString(msg) || msg == "The operation was canceled." {
+					if _, next := r.Peek(1); next == io.EOF {
+						return nil
+					}
 				}
 			}
 			if _, writeErr := io.WriteString(w, line); writeErr != nil {

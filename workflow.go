@@ -45,9 +45,9 @@ func (o options) workflow(dir string) ([]byte, []string, error) {
 		{Name: "offload", Run: literal(shellCommand(o.command)), Dir: literal(dir), Env: env},
 	}
 	job := map[string]any{
-		"runs-on": []string{"self-hosted", "ci-fargate-spot", "ci-cpu-4", architecture(),
+		"runs-on": []string{"self-hosted", "ci-" + o.capacity, "ci-cpu-" + o.cpu, o.arch,
 			"ci-job-${{ github.run_id }}-${{ github.run_attempt }}-piece-${{ strategy.job-index }}"},
-		"timeout-minutes": 110,
+		"timeout-minutes": o.timeout,
 		"strategy":        map[string]any{"fail-fast": false, "matrix": map[string]any{"piece": []int{1}}},
 		"steps":           steps,
 	}

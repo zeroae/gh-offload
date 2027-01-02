@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -64,7 +65,7 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 		fmt.Fprintf(stderr, "offload %s: no result, cannot send Snapshot: %v\n", id, err)
 		return 125
 	}
-	fmt.Fprintf(stderr, "offload %s: %s, on fargate-spot (4 vCPUs, %s)\n", id, shellCommand(o.command), architecture())
+	fmt.Fprintf(stderr, "offload %s: %s, on %s (%s vCPUs, %s)\n", id, shellCommand(o.command), o.capacity, o.cpu, o.arch)
 	if snap.files == 1 {
 		fmt.Fprintln(stderr, "  sent 1 file, 0 untracked")
 	} else {
@@ -76,6 +77,10 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 			fmt.Fprintf(stderr, "  could not delete offload/%s: %v\n", id, err)
 		}
 	})
+	if err == errTimedOut {
+		fmt.Fprintf(stderr, "offload %s: timed out (%dm limit, %d)\n", id, o.timeout, code)
+		return code
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "offload %s: no result, %v\n", id, err)
 		return 125
@@ -85,15 +90,22 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 }
 
 type options struct {
-	allow   map[string]bool
-	command []string
-	env     []string
+	capacity string
+	cpu      string
+	arch     string
+	timeout  int
+	allow    map[string]bool
+	command  []string
+	env      []string
 }
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*$`)
 
 func parse(args []string) (options, []string) {
-	o := options{allow: make(map[string]bool)}
+	o := options{
+		allow:    make(map[string]bool),
+		capacity: "fargate-spot", cpu: "4", arch: architecture(), timeout: 110,
+	}
 	envIndex := 0
 	var problems []string
 	for len(args) > 0 {
@@ -103,28 +115,53 @@ func parse(args []string) (options, []string) {
 		}
 		flag, value, inline := strings.Cut(args[0], "=")
 		args = args[1:]
+		if !inline && len(args) > 0 && !strings.HasPrefix(args[0], "--") {
+			value, args = args[0], args[1:]
+		}
 		switch flag {
-		case "--allow", "--env":
-			if !inline && len(args) > 0 && !strings.HasPrefix(args[0], "--") {
-				value, args = args[0], args[1:]
+		case "--capacity":
+			switch value {
+			case "fargate-spot", "spot", "fargate", "ondemand":
+				o.capacity = value
+			default:
+				problems = append(problems, "Invalid --capacity. Choose fargate-spot, spot, fargate or ondemand.")
 			}
-			if flag == "--env" {
-				envIndex++
-				name, _, ok := strings.Cut(value, "=")
-				if !ok || !envName.MatchString(name) {
-					problems = append(problems, fmt.Sprintf("Invalid --env %d. Use --env NAME=value with a shell variable name.", envIndex))
-				} else {
-					o.env = append(o.env, value)
-				}
-				continue
+		case "--cpu":
+			switch value {
+			case "2", "4", "8", "16":
+				o.cpu = value
+			default:
+				problems = append(problems, "Invalid --cpu. Choose 2, 4, 8 or 16.")
 			}
+		case "--arch":
+			if value == "x64" || value == "arm64" {
+				o.arch = value
+			} else {
+				problems = append(problems, "Invalid --arch. Choose x64 or arm64.")
+			}
+		case "--timeout":
+			minutes, err := strconv.Atoi(value)
+			if err != nil || minutes < 1 || minutes > 110 {
+				problems = append(problems, "Invalid --timeout. Use a whole number of minutes from 1 to 110.")
+			} else {
+				o.timeout = minutes
+			}
+		case "--env":
+			envIndex++
+			name, _, ok := strings.Cut(value, "=")
+			if !ok || !envName.MatchString(name) {
+				problems = append(problems, fmt.Sprintf("Invalid --env %d. Use --env NAME=value with a shell variable name.", envIndex))
+			} else {
+				o.env = append(o.env, value)
+			}
+		case "--allow":
 			if value == "" {
 				problems = append(problems, "--allow needs one repository-relative path. Use --allow <path>.")
 				continue
 			}
 			o.allow[filepath.Clean(value)] = true
 		default:
-			problems = append(problems, "Unknown option. Use gh offload [--allow <path>] [--env NAME=value] -- <command>.")
+			problems = append(problems, "Unknown option. Run gh offload --help for the available flags.")
 		}
 	}
 	if len(o.command) == 0 {
@@ -133,17 +170,23 @@ func parse(args []string) (options, []string) {
 	return o, problems
 }
 
-const help = `gh offload [--allow <path>] [--env NAME=value] -- <command> [args...]
+const help = `gh offload [options] -- <command> [args...]
 
-Run a command from this directory on a ZeroAE CI runner. The default is
-Fargate Spot with 4 vCPUs and this machine's architecture. The job limit
-is 110 minutes. Use a private zeroae repository with the runners enabled,
-a GitHub origin, Git push access and an authenticated gh CLI.
+Run a command from this directory on a ZeroAE CI runner. Use a private
+zeroae repository with the runners enabled, a GitHub origin, Git push
+access and an authenticated gh CLI.
 
-  --env NAME=value  Set a variable for the command. Repeat for more variables.
-  --allow <path>    Allow one repository-relative file past the secret and
-                    10 MB checks. Repeat for more files.
-  --help            Print this help.
+  --capacity <kind>    fargate-spot (Fargate Spot, default) or
+                       fargate (Fargate On-Demand). For Docker, choose
+                       spot (EC2 Spot) or ondemand (EC2 On-Demand).
+  --cpu <count>        2, 4, 8 or 16 vCPUs. The default is 4 vCPUs.
+  --arch <arch>        x64 or arm64. Defaults to this machine's architecture.
+  --timeout <minutes>  Job limit in whole minutes from 1 to 110.
+                       The default and maximum are 110 minutes.
+  --env NAME=value     Set a variable for the command. Repeat for more.
+  --allow <path>       Allow one repository-relative file past the secret and
+                       10 MB checks. Repeat for more files.
+  --help               Print this help.
 
 The Snapshot includes tracked files as they are on disk, conflict markers
 and untracked files. It omits ignored files, nested repositories, nested
@@ -163,4 +206,6 @@ carries status messages and the run address.
 Returns the command's exit code, including 0 on success. A refusal, failed
 checkout or other case with no result returns 125. If the command itself
 exits 125, the last line on stderr says "exit 125" instead of "no result".
+A job that reaches its limit returns 124 and the last line says "timed out".
+If the command itself exits 124, the last line says "exit 124".
 `
