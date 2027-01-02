@@ -95,9 +95,9 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 		limit: time.Duration(o.timeout) * time.Minute, stdout: stdout, stderr: stderr,
 	}
 	code, err := f.follow(sha)
-	interrupted := ctx.Err() != nil
-	if interrupted {
-		code = f.cancel(id, sha)
+	var cancellation string
+	if ctx.Err() != nil {
+		cancellation = f.cancel(id, sha)
 	}
 	if f.completed {
 		// The run has ended even if Ctrl-C interrupted the log download.
@@ -106,8 +106,12 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 			fmt.Fprintf(stderr, "  could not delete offload/%s: %v\n", id, err)
 		}
 	}
-	if interrupted {
-		return code
+	if cancellation != "" {
+		if f.runURL != "" {
+			cancellation += "  " + f.runURL
+		}
+		fmt.Fprintf(stderr, "offload %s: %s\n", id, cancellation)
+		return 130
 	}
 	if err == errRemoteCancel {
 		fmt.Fprintf(stderr, "offload %s: cancelled on GitHub (130)\n", id)
@@ -268,13 +272,18 @@ job after 24 hours, gh offload returns 125.
 
 Ctrl-C stops the extension with 130. Press it before the push and nothing
 is sent. After the push, the extension asks GitHub to cancel this Offload.
-It reports whether GitHub accepted the cancellation request and exits
-without waiting for the machine to stop. If the command itself exits 130,
-the last line says "exit 130".
+The last line on stderr reports whether GitHub accepted the cancellation
+request and links to the GitHub run if found. If the command itself exits
+130, the last line says "exit 130".
+
+Ctrl-C doesn't wait for the runner to stop or the open window to close.
+You may miss up to a minute of output locally. Follow the link to read
+that output in the job log once GitHub makes it available.
 
 Ctrl-C also reaches gh. Since gh may exit first, your shell may see gh's
 exit code or show the prompt before the extension prints its last line.
-Closing the terminal or hitting a local time limit leaves the Offload running.
+Other ways of stopping the extension, such as closing the terminal or
+hitting a local time limit, leave the Offload running.
 
 Returns the command's exit code, including 0 on success. A refusal, failed
 checkout or other case with no result returns 125. If the command itself
