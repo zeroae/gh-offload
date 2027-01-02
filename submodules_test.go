@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,13 +32,12 @@ func TestSubmoduleEditsAreReportedAlongsideOtherRefusals(t *testing.T) {
 	inner.git("config", "status.showUntrackedFiles", "no")
 	r.write(".env", "local")
 
-	before := []map[string]string{r.userState(), outer.userState(), inner.userState()}
+	before, outerBefore, innerBefore := r.userState(), outer.userState(), inner.userState()
 	msg := r.refused("--", "true")
 	contains(t, msg, "lib has edits", "lib/nested has edits", "Commit", "stash", "--allow .env")
-	after := []map[string]string{r.userState(), outer.userState(), inner.userState()}
-	if !reflect.DeepEqual(before, after) {
-		t.Error("refusal changed the working tree or a submodule")
-	}
+	r.checkUserState(before)
+	outer.checkUserState(outerBefore)
+	inner.checkUserState(innerBefore)
 }
 
 func TestSubmoduleLFSFilesCannotBeAllowed(t *testing.T) {
@@ -164,15 +162,15 @@ func TestRunnerReproducesOnlyCheckedOutSubmodules(t *testing.T) {
 		"https://modules.example/inner.git":   "file://" + inner.bare,
 	})
 
-	before := []map[string]string{r.userState(), outer.userState(), inner.userState()}
+	before, outerBefore, innerBefore := r.userState(), outer.userState(), inner.userState()
 	a := newActions(r)
 	got := invoke(r.dir, a, a.clock, "--", "echo", "hello")
 	if got.code != 0 || got.out != "hello\n" {
 		t.Fatalf("got %+v", got)
 	}
-	if after := []map[string]string{r.userState(), outer.userState(), inner.userState()}; !reflect.DeepEqual(before, after) {
-		t.Error("changed the working tree or a submodule")
-	}
+	r.checkUserState(before)
+	outer.checkUserState(outerBefore)
+	inner.checkUserState(innerBefore)
 	if sha := r.remote("rev-parse", a.sha+":"+path); sha != oldOuter {
 		t.Errorf("Snapshot has %s, want %s", sha, oldOuter)
 	}

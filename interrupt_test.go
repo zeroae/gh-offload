@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -152,9 +151,7 @@ func TestCtrlCBeforePushLeavesBothRepositoriesAlone(t *testing.T) {
 		t.Fatalf("Ctrl-C before push, got %+v", got)
 	}
 	contains(t, got.err, "cancelled", "nothing was sent")
-	if !reflect.DeepEqual(before, r.userState()) {
-		t.Error("Ctrl-C changed local state")
-	}
+	r.checkUserState(before)
 	if refs != r.remote("for-each-ref") || objects != r.remote("count-objects", "-v") {
 		t.Error("Ctrl-C before push sent data to the remote")
 	}

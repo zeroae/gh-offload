@@ -75,9 +75,7 @@ func TestInterruptedFollowingLeavesOnlyTheOffloadBranch(t *testing.T) {
 		t.Errorf("can't recover command from %q", msg)
 	}
 	contains(t, got.err, "offload "+id, "no result")
-	if !reflect.DeepEqual(before, r.userState()) {
-		t.Error("push changed local Git state or files")
-	}
+	r.checkUserState(before)
 }
 
 // GitHub lists other workflows and events before the push run appears.
@@ -185,6 +183,30 @@ func TestFollowOnlyTheMatchingRunAndReturnItsOutput(t *testing.T) {
 	if branches := r.remote("for-each-ref", "refs/heads/offload/"); branches != "" {
 		t.Errorf("completed branch left behind: %s", branches)
 	}
+}
+
+func TestOffloadPreservesLocalRefsBeforeAndAfterFetch(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	before := r.userState()
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/logs") {
+			// The push must not create a tracking ref. If the user fetches
+			// while following, cleanup must not delete their tracking ref.
+			r.checkUserState(before)
+			r.git("fetch", "origin")
+			if r.git("for-each-ref", "--format=%(objectname)", "refs/remotes/origin/offload/") != a.sha+"\n" {
+				t.Fatal("fetch did not create the Offload tracking ref")
+			}
+			before = r.userState()
+		}
+		return a.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, a.clock, "--", "echo", "hello")
+	if got.code != 0 || got.out != "hello\n" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatal("expected a completed Offload and remote branch cleanup")
+	}
+	r.checkUserState(before)
 }
 
 func TestFailedCommandReturnsItsOwnExitCodeFromTheAnnotation(t *testing.T) {
@@ -339,9 +361,7 @@ func TestOffloadSendsWorkingFilesAndLeavesLocalStateAlone(t *testing.T) {
 	if got.code != 0 {
 		t.Fatalf("got %+v", got)
 	}
-	if !reflect.DeepEqual(before, r.userState()) {
-		t.Error("branch, HEAD, index, stash, refs, status or files changed")
-	}
+	r.checkUserState(before)
 	contains(t, got.err, "sent 7 files, 1 of them untracked")
 	if strings.Count(got.err, "left out") != 1 {
 		t.Errorf("wanted one line naming omissions in %q", got.err)
@@ -398,9 +418,7 @@ func TestConcurrentOffloadsKeepUnpushedHistoryLocalWithoutAParent(t *testing.T) 
 			t.Errorf("%s lost working files", branch)
 		}
 	}
-	if !reflect.DeepEqual(before, r.userState()) {
-		t.Error("concurrent Offloads changed local state")
-	}
+	r.checkUserState(before)
 }
 
 func TestPushedWorkflowRunsOnePieceWithLiteralArgumentsAndEnvironment(t *testing.T) {
@@ -502,9 +520,7 @@ func TestOffloadLeavesMergeUnresolvedAndSendsConflictMarkers(t *testing.T) {
 	if body := r.remote("show", a.sha+":note"); body != "<<<<<<< HEAD\nmain\n=======\ntopic\n>>>>>>> topic" {
 		t.Errorf("unexpected conflict contents %q", body)
 	}
-	if !reflect.DeepEqual(before, r.userState()) {
-		t.Error("merge state or files changed")
-	}
+	r.checkUserState(before)
 }
 
 func TestHelpWorksOutsideACheckoutWithoutGitHub(t *testing.T) {

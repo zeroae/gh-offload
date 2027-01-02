@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -291,14 +292,24 @@ func TestStagedNestedRepositoryIsNotASubmodule(t *testing.T) {
 	excludes(t, msg, "converted/secret.key")
 }
 
-func (r *repo) userState() map[string]string {
+type userState struct {
+	git   map[string]string
+	files map[string][sha256.Size]byte
+}
+
+func (r *repo) userState() userState {
 	r.t.Helper()
-	state := map[string]string{
-		"branch": r.git("rev-parse", "--abbrev-ref", "HEAD"),
-		"HEAD":   r.git("rev-parse", "HEAD"),
-		"stash":  r.git("stash", "list", "--format=%H"),
-		"refs":   r.git("for-each-ref"),
-		"status": r.git("status", "--porcelain=v2"),
+	state := userState{
+		git: map[string]string{
+			"branch": r.git("rev-parse", "--abbrev-ref", "HEAD"),
+			"HEAD":   r.git("rev-parse", "HEAD"),
+			"index":  "",
+			"stash":  r.git("stash", "list", "--format=%H"),
+			"refs":   r.git("for-each-ref"),
+			"status": r.git("status", "--porcelain=v2"),
+			"config": r.git("config", "--local", "--list", "-z"),
+		},
+		files: make(map[string][sha256.Size]byte),
 	}
 	index := strings.TrimSuffix(r.git("rev-parse", "--git-path", "index"), "\n")
 	for name := range strings.SplitSeq(index+"\x00"+r.git("ls-files", "-co", "-z"), "\x00") {
@@ -319,9 +330,26 @@ func (r *repo) userState() map[string]string {
 		if err != nil {
 			r.t.Fatal(err)
 		}
-		state[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+		if name == index {
+			state.git["index"] = fmt.Sprintf("%x", sha256.Sum256(data))
+		} else {
+			state.files[name] = sha256.Sum256(data)
+		}
 	}
 	return state
+}
+
+func (r *repo) checkUserState(before userState) {
+	r.t.Helper()
+	after := r.userState()
+	for field, want := range before.git {
+		if after.git[field] != want {
+			r.t.Errorf("local %s changed", field)
+		}
+	}
+	if !maps.Equal(before.files, after.files) {
+		r.t.Error("working tree files changed")
+	}
 }
 
 func TestHiddenEditsStayLocalAndUserStateIsIntact(t *testing.T) {
@@ -349,9 +377,7 @@ func TestHiddenEditsStayLocalAndUserStateIsIntact(t *testing.T) {
 
 	before := r.userState()
 	msg := r.refused("--", "true")
-	if after := r.userState(); !reflect.DeepEqual(before, after) {
-		t.Error("branch, HEAD, refs, stash, status, index or files changed")
-	}
+	r.checkUserState(before)
 	contains(t, msg, "--allow untracked.env")
 	excludes(t, msg, "--allow assume", "--allow skip", "ignored", "no-edit", testToken)
 	for line := range strings.Lines(msg) {
@@ -380,9 +406,7 @@ func TestGeneratedWorkflowReplacesLocalFileOnlyInSnapshot(t *testing.T) {
 	msg := r.refused("--env", "VALUE=a=b", "--", "true")
 	contains(t, msg, "--allow other.env")
 	excludes(t, msg, "gh-offload.yml", testToken)
-	if !reflect.DeepEqual(before, r.userState()) {
-		t.Error("local workflow or index changed")
-	}
+	r.checkUserState(before)
 }
 
 func TestAllowWorkflowDoesNotBypassItsLimits(t *testing.T) {

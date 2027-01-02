@@ -30,13 +30,6 @@ func (g gitRepo) command(args ...string) *exec.Cmd {
 		"-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false",
 	}
 	cmd := exec.CommandContext(g.ctx, "git", append(settings, args...)...)
-	if args[0] == "push" {
-		// Start still checks the interrupt context. Once the push starts,
-		// let Git report whether it landed, even on a terminal-wide Ctrl-C.
-		// Killing Git could hide a branch the server has already accepted.
-		cmd.Cancel = nil
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
 	cmd.Dir = g.dir
 	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	if g.index != "" {
@@ -144,15 +137,27 @@ func (g gitRepo) send(s snapshot, url, id string, command []string) (string, err
 
 var missingWorkflowScope = regexp.MustCompile("(?i)without [`'\"]?workflow[`'\"]? scope")
 
-// Push by URL so Git won't create a local remote-tracking ref. An empty
-// expected object means the branch must not already exist.
+// An empty expected object means the branch must not already exist.
 func (g gitRepo) push(url, id, sha, expected string) error {
 	ref := "refs/heads/offload/" + id
-	_, err := g.git("push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
+	// Since Git 2.56 a URL push can borrow origin's fetch refspec and
+	// update local refs. Give the URL its own command-only remote with
+	// no fetch refspec, both when creating and when deleting the branch.
+	cmd := g.command("-c", "remote."+url+".url="+url,
+		"push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
 		"--force-with-lease="+ref+":"+expected, url, sha+":"+ref)
+	// Start still checks the interrupt context. Once the push starts,
+	// let Git report whether it landed, even on a terminal-wide Ctrl-C.
+	// Killing Git could hide a branch the server has already accepted.
+	cmd.Cancel = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	_, err := cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && missingWorkflowScope.Match(exit.Stderr) {
 		return errors.New("GitHub refused the push without workflow scope. Run gh auth refresh -s workflow")
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("git push failed: %w", err)
+	}
+	return nil
 }
