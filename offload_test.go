@@ -265,6 +265,9 @@ func TestRedirectedStepLogUsesNoGitHubCredentials(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = original })
 	http.DefaultTransport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "logs.example.org" {
+			if _, limited := req.Context().Deadline(); limited {
+				t.Error("active download has a whole-body deadline")
+			}
 			if req.Header.Get("Authorization") != "" {
 				t.Error("GitHub authorization reached log storage")
 			}
@@ -717,5 +720,51 @@ func TestFailedCommandChecksAllFailureAnnotations(t *testing.T) {
 				contains(t, got.err, "no result", "exit code", "annotation")
 			}
 		})
+	}
+}
+
+func TestMatchingRunBeyondTheFirstPage(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	newer := strings.TrimSuffix(strings.Repeat(`{"id":25,"head_sha":"other","event":"push","path":"other.yml"},`, 100), ",")
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/actions/runs") && req.URL.Query().Get("page") != "2" {
+			return response(200, `{"total_count":101,"workflow_runs":[`+newer+`]}`), nil
+		}
+		return a.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, a.clock, "--", "echo", "hello")
+	if got.code != 0 || got.out != "hello\n" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestTransientGitHubReadsKeepFollowingWithoutRepeatingOutput(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	failures := map[string]int{"/actions/runs": 502, "/actions/runs/24": 429, "/actions/runs/24/jobs": 0, "/actions/jobs/56/steps/3/logs": 503}
+	var resume time.Time
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if a.clock.Now().Before(resume) {
+			t.Fatalf("sent %s before Retry-After elapsed", req.URL.Path)
+		}
+		path := strings.TrimPrefix(req.URL.Path, "/repos/zeroae/example")
+		if status, ok := failures[path]; ok {
+			delete(failures, path)
+			if status == 0 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			res := response(status, "")
+			if status == 429 {
+				res.Header = http.Header{"Retry-After": {"4"}}
+				resume = a.clock.Now().Add(4 * time.Second)
+			}
+			return res, nil
+		}
+		return a.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, a.clock, "--", "echo", "hello")
+	if got.code != 0 || got.out != "hello\n" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("got %+v", got)
 	}
 }

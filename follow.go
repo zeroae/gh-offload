@@ -25,27 +25,45 @@ const startWait = 2 * time.Minute
 // The plain list shows new runs sooner than the head_sha filter. Several
 // workflows can start on the same push.
 func (f *follower) findRun(sha string) (workflowRun, error) {
-	for {
-		runs, err := f.api.runs()
-		if err != nil {
-			return workflowRun{}, err
-		}
-		for _, r := range runs {
-			path, _, _ := strings.Cut(r.Path, "@")
-			if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
-				f.runID = r.ID
-				fmt.Fprintln(f.stderr, " ", r.HTMLURL)
-				return r, nil
+	// Keep looking at the newest page while walking at most one older
+	// page per poll. A busy repository cannot consume the request budget.
+	api := *f.api
+	api.deadline = f.pushed.Add(startWait)
+	older := 2
+	for f.clock.Now().Sub(f.pushed) < startWait {
+		for _, number := range []int{1, older} {
+			page, err := api.runs(number)
+			if !f.clock.Now().Before(api.deadline) {
+				break
+			}
+			if err != nil {
+				return workflowRun{}, err
+			}
+			for _, r := range page.Runs {
+				path, _, _ := strings.Cut(r.Path, "@")
+				if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
+					f.runID = r.ID
+					fmt.Fprintln(f.stderr, " ", r.HTMLURL)
+					return r, nil
+				}
+			}
+			if len(page.Runs) < 100 || page.Total > 0 && number*100 >= page.Total {
+				older = 2
+				break
+			}
+			if number > 1 {
+				older++
 			}
 		}
 		remaining := startWait - f.clock.Now().Sub(f.pushed)
 		if remaining <= 0 {
-			return workflowRun{}, fmt.Errorf("no matching run within 2 minutes of the push. Actions may be disabled or GitHub may have reached its workflow run limit")
+			break
 		}
 		if err := f.clock.Wait(f.api.ctx, min(time.Second, remaining)); err != nil {
 			return workflowRun{}, err
 		}
 	}
+	return workflowRun{}, fmt.Errorf("no matching run within 2 minutes of the push. Actions may be disabled or GitHub may have reached its workflow run limit")
 }
 
 func (f *follower) follow(sha string, cleanup func()) (int, error) {
@@ -54,13 +72,31 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 		return 125, err
 	}
 	var queued, started, warned bool
+	warn := func(hint string) {
+		fmt.Fprintf(f.stderr, "  Still waiting after 2 minutes. The budget may be full. %s On-Demand requests for 16 vCPUs never start. Press Ctrl-C to cancel.\n", hint)
+		warned = true
+	}
+	poll := *f.api
+	poll.retryWait = func(delay time.Duration) error {
+		// Honor a Retry-After that spans the warning. History itself
+		// would need more requests during the rate limit.
+		remaining := max(0, startWait-f.clock.Now().Sub(f.pushed))
+		if !started && !warned && remaining <= delay {
+			if err := f.clock.Wait(poll.ctx, remaining); err != nil {
+				return err
+			}
+			warn("Check that this repo is set up for the runners.")
+			delay -= remaining
+		}
+		return f.clock.Wait(poll.ctx, delay)
+	}
 	for {
 		done := run.Status == "completed"
 		if done {
 			defer cleanup()
 		}
 		if !started || done {
-			pieces, err := f.api.jobs(run.ID)
+			pieces, err := poll.jobs(run.ID)
 			if err != nil {
 				return 125, err
 			}
@@ -88,19 +124,21 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 				return f.result(pieces[0])
 			}
 		}
-		delay := 3 * time.Second
+		delay := 15 * time.Second
+		if f.clock.Now().Sub(f.pushed) < time.Minute {
+			delay = 3 * time.Second
+		}
 		if !started && !warned {
 			if remaining := startWait - f.clock.Now().Sub(f.pushed); remaining > 0 {
 				delay = min(delay, remaining)
 			} else {
-				fmt.Fprintf(f.stderr, "  Still waiting after 2 minutes. The budget may be full. %s On-Demand requests for 16 vCPUs never start. Press Ctrl-C to cancel.\n", f.api.setupHint(run))
-				warned = true
+				warn(f.api.setupHint(run))
 			}
 		}
 		if err := f.clock.Wait(f.api.ctx, delay); err != nil {
 			return 125, err
 		}
-		if err := f.api.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
+		if err := poll.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
 			return 125, err
 		}
 	}
@@ -175,7 +213,7 @@ func (f *follower) result(p job) (int, error) {
 }
 
 func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
-	log, err := f.api.stepLog(id, step.Number, f.clock)
+	log, err := f.api.stepLog(id, step.Number)
 	if err != nil {
 		return err
 	}

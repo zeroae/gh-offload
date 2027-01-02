@@ -52,7 +52,7 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	started := clock.Now()
 	g := gitRepo{dir: dir, ctx: ctx}
 	o, problems := parse(args)
-	api, err := destination(g, transport)
+	api, err := destination(g, transport, clock)
 	if err != nil {
 		problems = append(problems, err.Error())
 	}

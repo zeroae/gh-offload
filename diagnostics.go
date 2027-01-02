@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Without a job ID, look for the workflow error on its check suite.
@@ -40,7 +41,9 @@ func (api *github) rejectedWorkflow(suite int64) error {
 
 // The queued Piece already carries our labels. Check up to 30 other
 // runs, plus earlier Offloads even if they predate those runs.
-func (api *github) setupHint(current workflowRun) string {
+func (api github) setupHint(current workflowRun) string {
+	// This is an advisory check. A slow repo must not stall following.
+	api.deadline = api.clock.Now().Add(5 * time.Second)
 	const possible = "Check that this repo is set up for the runners."
 	const likely = "This repo likely isn't set up for the runners"
 	const previous = "An earlier Offload got a machine."
@@ -71,6 +74,9 @@ func (api *github) setupHint(current workflowRun) string {
 			}
 		}
 	}
+	if len(recent.Runs) == 0 || len(seen) < min(31, recent.Total) {
+		return possible + " " + unknown
+	}
 	if recent.Total > len(seen) {
 		ran, err := api.earlierOffloadRan(current.WorkflowID, seen)
 		if err != nil {
@@ -94,12 +100,20 @@ func recentRuns(count int) string {
 }
 
 func (api *github) earlierOffloadRan(workflow int64, seen map[int64]bool) (bool, error) {
+	listed := map[int64]bool{}
 	for page := 1; ; page++ {
 		var history runPage
 		if err := api.get(fmt.Sprintf("actions/workflows/%d/runs?per_page=100&page=%d", workflow, page), &history); err != nil {
 			return false, err
 		}
+		if len(history.Runs) == 0 {
+			return false, errors.New("incomplete workflow history")
+		}
 		for _, run := range history.Runs {
+			if listed[run.ID] {
+				return false, errors.New("duplicate workflow history")
+			}
+			listed[run.ID] = true
 			if seen[run.ID] {
 				continue
 			}
@@ -113,8 +127,11 @@ func (api *github) earlierOffloadRan(workflow int64, seen map[int64]bool) (bool,
 				}
 			}
 		}
-		if page*100 >= history.Total {
+		if len(listed) == history.Total {
 			return false, nil
+		}
+		if len(history.Runs) < 100 || len(listed) >= 1000 {
+			return false, errors.New("incomplete workflow history")
 		}
 	}
 }

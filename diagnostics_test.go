@@ -169,6 +169,7 @@ func TestRunnerSetupHintChecksOtherWorkflowsInShortHistory(t *testing.T) {
 		name, job string
 		likely    bool
 	}{
+		{"earlier queued Offload", `{"status":"queued","labels":["ci-spot"]}`, false},
 		{"other runners", `{"labels":["ubuntu-latest"],"runner_id":32}`, true},
 		{"requests our runners", `{"labels":["self-hosted","ci-spot","ci-cpu-8","x64"],"status":"queued"}`, false},
 	} {
@@ -179,6 +180,9 @@ func TestRunnerSetupHintChecksOtherWorkflowsInShortHistory(t *testing.T) {
 				switch req.URL.Path {
 				case "/repos/zeroae/example/actions/runs":
 					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+						if tt.name == "earlier queued Offload" {
+							return response(200, `{"total_count":2,"workflow_runs":[{"id":24},{"id":22,"path":".github/workflows/gh-offload.yml"}]}`), nil
+						}
 						return response(200, `{"total_count":3,"workflow_runs":[
 					{"id":24,"workflow_id":8,"event":"push","path":".github/workflows/gh-offload.yml"},
 					{"id":23,"event":"push","path":".github/workflows/ci.yml"},
@@ -209,6 +213,7 @@ func TestRunnerSetupHintChecksEarlierOffloadsBeyondRecentRuns(t *testing.T) {
 	for _, tt := range []struct{ name, earlierJob, want string }{
 		{"got a machine", `{"status":"completed","conclusion":"failure","runner_id":15}`, "earlier Offload got a machine"},
 		{"passed", `{"status":"completed","conclusion":"success","started_at":"2027-01-10T08:00:00Z"}`, "earlier Offload got a machine"},
+		{"incomplete", "", "Could not check"},
 		{"never started", `{"status":"completed","conclusion":"cancelled","runner_id":0,"labels":["self-hosted","ci-spot"]}`, "likely"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -225,6 +230,9 @@ func TestRunnerSetupHintChecksEarlierOffloadsBeyondRecentRuns(t *testing.T) {
 						return response(200, `{"total_count":32,"workflow_runs":[`+strings.Join(recent, ",")+`]}`), nil
 					}
 				case "/repos/zeroae/example/actions/workflows/8/runs":
+					if tt.name == "incomplete" {
+						return response(200, `{"total_count":102,"workflow_runs":[]}`), nil
+					}
 					return response(200, `{"total_count":2,"workflow_runs":[{"id":24},{"id":10,"event":"push","path":".github/workflows/gh-offload.yml"}]}`), nil
 				case "/repos/zeroae/example/actions/runs/10/jobs":
 					return response(200, `{"jobs":[`+tt.earlierJob+`]}`), nil
@@ -351,4 +359,51 @@ func TestRejectedPushReportsRemedyWithoutRemoteDetails(t *testing.T) {
 	got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
 	contains(t, got.err, "origin", "rejected", "rules")
 	excludes(t, got.err, "private-detail", r.bare, originURL)
+}
+
+func TestDiscoveryRetryCannotExtendTwoMinuteDeadline(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/actions/runs") {
+			if a.clock.Now().Sub(a.start) >= 119*time.Second {
+				res := response(429, "")
+				res.Header = http.Header{"Retry-After": {"30"}}
+				return res, nil
+			}
+			return response(200, `{"workflow_runs":[]}`), nil
+		}
+		return a.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, a.clock, "--", "true")
+	if got.code != 125 || a.clock.Now().Sub(a.start) != 2*time.Minute {
+		t.Fatalf("at %s: %+v", a.clock.Now().Sub(a.start), got)
+	}
+	contains(t, got.err, "no matching run")
+}
+
+func TestLongQueueRespectsWarningAndRequestBudget(t *testing.T) {
+	r := newRepo(t)
+	q := &queuedRun{actions: newActions(r), wait: time.Hour}
+	var out, stderr bytes.Buffer
+	var requests int
+	var limited bool
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		requests++
+		elapsed := q.clock.Now().Sub(q.start)
+		if elapsed > 2*time.Minute && !strings.Contains(stderr.String(), "Ctrl-C") {
+			t.Fatalf("warning delayed until %s", elapsed)
+		}
+		if elapsed >= 105*time.Second && !limited && strings.HasSuffix(req.URL.Path, "/runs/24") {
+			limited = true
+			res := response(429, "")
+			res.Header = http.Header{"Retry-After": {"30"}}
+			return res, nil
+		}
+		return q.RoundTrip(req)
+	})
+	code := run([]string{"--", "echo", "hello"}, r.dir, &out, &stderr, transport, q.clock)
+	if code != 0 || out.String() != "hello\n" || requests > 600 || strings.Count(stderr.String(), "Ctrl-C") != 1 {
+		t.Fatalf("%d requests, exit %d, stderr %s", requests, code, stderr.String())
+	}
 }

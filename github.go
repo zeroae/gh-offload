@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,10 +33,13 @@ func (ghTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type github struct {
-	ctx     context.Context
-	client  *http.Client
-	repo    string
-	pushURL string
+	ctx       context.Context
+	clock     clock
+	deadline  time.Time
+	retryWait func(time.Duration) error
+	client    *http.Client
+	repo      string
+	pushURL   string
 }
 
 var originPattern = regexp.MustCompile(`(?i)^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?$`)
@@ -70,7 +74,7 @@ func (g gitRepo) checkPushURL(url, repo string) error {
 	return fmt.Errorf(problem)
 }
 
-func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
+func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, error) {
 	const remedy = "Set origin to a private zeroae repository on github.com."
 	// Read the configured GitHub URL before Git applies insteadOf.
 	url, err := g.git("config", "--get-all", "remote.origin.url")
@@ -91,7 +95,7 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 	if err := g.checkPushURL(url, match[1]); err != nil {
 		return nil, err
 	}
-	api := &github{ctx: g.ctx, repo: match[1], pushURL: url, client: &http.Client{
+	api := &github{ctx: g.ctx, clock: clock, repo: match[1], pushURL: url, client: &http.Client{
 		Transport: transport, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -100,13 +104,8 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 		Private    bool
 		Visibility string
 	}
-	res, err := getURL(api.ctx, api.client, "https://api.github.com/repos/"+api.repo)
-	if err != nil {
-		return nil, fmt.Errorf("cannot verify origin. Check the network and gh auth status.")
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&info) != nil || !strings.EqualFold(info.FullName, api.repo) {
-		return nil, fmt.Errorf("cannot verify origin. Check the repository URL and gh auth status.")
+	if api.get("", &info) != nil || !strings.EqualFold(info.FullName, api.repo) {
+		return nil, fmt.Errorf("cannot verify origin. Check the repository URL, network and gh auth status.")
 	}
 	if info.Visibility == "internal" {
 		return nil, fmt.Errorf("origin is internal. %s", remedy)
@@ -142,7 +141,7 @@ type jobStep struct {
 }
 
 func (api *github) url(path string) string {
-	return "https://api.github.com/repos/" + api.repo + "/" + path
+	return strings.TrimSuffix("https://api.github.com/repos/"+api.repo+"/"+path, "/")
 }
 
 func getURL(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
@@ -153,19 +152,104 @@ func getURL(ctx context.Context, client *http.Client, url string) (*http.Respons
 	if err != nil {
 		return nil, err
 	}
-	return client.Do(req)
+	if client.Timeout != 0 {
+		return client.Do(req)
+	}
+	// Bound connection, redirects and headers, but let an active log
+	// stream run until EOF or Ctrl-C.
+	ctx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(30*time.Second, cancel)
+	res, err := client.Do(req.WithContext(ctx))
+	timer.Stop()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	res.Body = &logBody{res.Body, cancel}
+	return res, nil
+}
+
+type logBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *logBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
 }
 
 func (api *github) get(path string, target any) error {
-	res, err := getURL(api.ctx, api.client, api.url(path))
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", path, err)
+	_, err := api.read(api.client, path, target)
+	return err
+}
+
+// Only retry GETs. Decode JSON after a complete read, and never replay
+// streamed log bytes once the caller has started printing them.
+func (api *github) read(client *http.Client, path string, target any) (io.ReadCloser, error) {
+	label := path
+	if target == nil {
+		label = "step log"
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("cannot read %s: HTTP %d", path, res.StatusCode)
+	for attempt := 1; ; attempt++ {
+		bounded := *client
+		if !api.deadline.IsZero() {
+			remaining := api.deadline.Sub(api.clock.Now())
+			if remaining <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			bounded.Timeout = min(remaining, bounded.Timeout)
+		}
+		res, err := getURL(api.ctx, &bounded, api.url(path))
+		delay := time.Duration(attempt) * time.Second
+		retry := attempt < 3
+		if err == nil {
+			if res.StatusCode == http.StatusOK {
+				if target == nil {
+					return res.Body, nil
+				}
+				var data []byte
+				data, err = io.ReadAll(res.Body)
+				if err == nil {
+					res.Body.Close()
+					return nil, json.Unmarshal(data, target)
+				}
+			} else {
+				status := res.StatusCode
+				err = fmt.Errorf("HTTP %d", status)
+				switch {
+				case target == nil && status == http.StatusNotFound:
+					// Storage may lag completion for a few seconds.
+					delay, retry = 2*time.Second, attempt < 15
+				case status == 429 || status == 403 && (res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0"):
+					if seconds, _ := strconv.ParseInt(res.Header.Get("Retry-After"), 10, 32); seconds > 0 {
+						delay = time.Duration(seconds) * time.Second
+					} else if reset, _ := strconv.ParseInt(res.Header.Get("X-RateLimit-Reset"), 10, 64); reset > 0 {
+						delay = max(delay, time.Unix(reset, 0).Sub(api.clock.Now()))
+					}
+				case status < 500:
+					retry = false
+				}
+			}
+			res.Body.Close()
+		} else {
+			err = fmt.Errorf("network error")
+		}
+		if !api.deadline.IsZero() {
+			delay = min(delay, api.deadline.Sub(api.clock.Now()))
+		}
+		if !retry || delay > time.Minute {
+			return nil, fmt.Errorf("cannot read %s: %w", label, err)
+		}
+		if api.retryWait != nil {
+			err = api.retryWait(delay)
+		} else {
+			err = api.clock.Wait(api.ctx, delay)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return json.NewDecoder(res.Body).Decode(target)
 }
 
 type runPage struct {
@@ -173,10 +257,10 @@ type runPage struct {
 	Total int           `json:"total_count"`
 }
 
-func (api *github) runs() ([]workflowRun, error) {
+func (api *github) runs(number int) (runPage, error) {
 	var page runPage
-	err := api.get("actions/runs", &page)
-	return page.Runs, err
+	err := api.get(fmt.Sprintf("actions/runs?per_page=100&page=%d", number), &page)
+	return page, err
 }
 
 func (api *github) jobs(id int64) ([]job, error) {
@@ -207,8 +291,9 @@ func (api *github) annotations(id int64) ([]annotation, error) {
 
 // Only log downloads redirect, to a signed storage URL. Keep it out of
 // diagnostics and leave the redirect policy for repository checks intact.
-func (api *github) stepLog(jobID int64, number int, clock clock) (io.ReadCloser, error) {
+func (api *github) stepLog(jobID int64, number int) (io.ReadCloser, error) {
 	client := *api.client
+	client.Timeout = 0
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 || req.URL.Scheme != "https" || req.URL.User != nil {
 			return http.ErrUseLastResponse
@@ -216,21 +301,5 @@ func (api *github) stepLog(jobID int64, number int, clock clock) (io.ReadCloser,
 		return nil
 	}
 	path := fmt.Sprintf("actions/jobs/%d/steps/%d/logs", jobID, number)
-	// Storage can still return 404 for a few seconds after the run ends.
-	for attempt := 1; ; attempt++ {
-		res, err := getURL(api.ctx, &client, api.url(path))
-		if err != nil {
-			return nil, fmt.Errorf("cannot download step log")
-		}
-		if res.StatusCode == http.StatusOK {
-			return res.Body, nil
-		}
-		res.Body.Close()
-		if res.StatusCode != http.StatusNotFound || attempt >= 15 {
-			return nil, fmt.Errorf("cannot read step log: HTTP %d", res.StatusCode)
-		}
-		if err := clock.Wait(api.ctx, 2*time.Second); err != nil {
-			return nil, err
-		}
-	}
+	return api.read(&client, path, nil)
 }
