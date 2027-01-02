@@ -1,6 +1,6 @@
 # Each offload pushes a branch that carries its own generated workflow
 
-Status: Proposed
+Status: Accepted
 
 An offload commits the snapshot together with a generated workflow file, and pushes both to a branch of its own, `offload/<id>`. GitHub runs a workflow on push from the pushed commit, so a repo merges nothing before its first offload, older branches work too, and the command finds its run by the commit and the name of the workflow file. AWS roles and the build cache see the offload branch, never the default branch, so unmerged code doesn't get what only the default branch may do.
 

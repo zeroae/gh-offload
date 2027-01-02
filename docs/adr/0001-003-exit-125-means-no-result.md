@@ -1,6 +1,6 @@
 # The exit code 125 means that the offload has no result
 
-Status: Proposed
+Status: Accepted
 
 Scripts and agents must tell "the tests failed" from "the offload didn't work", because the first asks for a fix and the second for another try. So the command returns:
 

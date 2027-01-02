@@ -1,6 +1,6 @@
 # Only Ctrl-C cancels an offload; any other stop leaves it running
 
-Status: Proposed
+Status: Accepted
 
 Ctrl-C cancels the offload, as it would stop a local command. When the command ends in another way, such as a closed terminal or an agent's time limit, the offload goes on, and `gh offload watch <id>` comes back to it. Agents' time limits are often shorter than these runs, and a cancel can't be undone.
 

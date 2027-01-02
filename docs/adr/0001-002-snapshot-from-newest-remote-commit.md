@@ -1,6 +1,6 @@
 # A snapshot sends only the files as they are now, checked first
 
-Status: Proposed
+Status: Accepted
 
 The commit of a snapshot has the newest ancestor of HEAD that GitHub already has as its parent, not HEAD itself. So commits that were never pushed stay on the workstation, and what an offload sends is the difference between two trees. The command checks that difference before it pushes, and refuses when a new or changed file looks like a secret, by its name or its content, or is larger than 10 MB. It never asks, because agents run it with nobody to answer; `--allow <path>` lets one file through these checks. A snapshot with Git LFS files is refused, and no flag changes that.
 
