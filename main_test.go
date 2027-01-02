@@ -588,3 +588,18 @@ func TestUnreadableFileNamesPathAndRemedy(t *testing.T) {
 	contains(t, msg, "protected file", "Permission denied", "Check file permissions")
 	excludes(t, msg, "private-detail")
 }
+
+func TestRewriteChangedDuringPreparationCannotRedirectThePush(t *testing.T) {
+	r := newRepo(t)
+	verify := r.transport
+	r.transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		r.git("config", "url.git@github.com:other/example.git.pushInsteadOf", originURL)
+		return verify.RoundTrip(req)
+	})
+	got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
+	if got.code != 125 || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "origin", "push URL", "rewrites")
+	excludes(t, got.err, "other/example")
+}

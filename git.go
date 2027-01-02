@@ -169,6 +169,10 @@ func pushRemote(url string) string { return "remote." + url + ".url=" + url }
 
 // An empty expected object means the branch must not already exist.
 func (g gitRepo) push(url, id, sha, expected string) error {
+	// The user can edit Git configuration while preparing or following.
+	if err := g.checkPushURL(url); err != nil {
+		return err
+	}
 	ref := "refs/heads/offload/" + id
 	// Since Git 2.56 a URL push can borrow origin's fetch refspec and
 	// update local refs. Give the URL its own command-only remote with

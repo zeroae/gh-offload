@@ -47,10 +47,11 @@ var originPattern = regexp.MustCompile(`(?i)^(?:https://github\.com/|git@github\
 // Ask Git to apply both insteadOf and pushInsteadOf, including the
 // command-only remote used for URL pushes. Never feed the expanded URL
 // back to Git, which could rewrite it a second time.
-func (g gitRepo) checkPushURL(url, repo string) error {
+func (g gitRepo) checkPushURL(url string) error {
 	const problem = "origin has a different push URL. Check Git URL rewrites and set origin to the same private zeroae repository on github.com."
+	verified := originPattern.FindStringSubmatch(url)
 	actual, err := g.git("remote", "get-url", "--push", "--all", "origin")
-	if err != nil || strings.ContainsAny(actual, "\n\r") {
+	if err != nil || verified == nil || strings.ContainsAny(actual, "\n\r") {
 		return fmt.Errorf(problem)
 	}
 	// Older Git versions omit command-only remotes from get-url.
@@ -58,7 +59,7 @@ func (g gitRepo) checkPushURL(url, repo string) error {
 	if err != nil || strings.Count(list, url+"\t"+actual+" (push)") != 1 || strings.Count(list, url+"\t") != 2 {
 		return fmt.Errorf(problem)
 	}
-	if m := originPattern.FindStringSubmatch(actual); m != nil && strings.EqualFold(m[1], repo) {
+	if m := originPattern.FindStringSubmatch(actual); m != nil && strings.EqualFold(m[1], verified[1]) {
 		return nil
 	}
 	// Allow a local bare mirror reached via insteadOf. A push-only
@@ -92,7 +93,7 @@ func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, 
 		}
 		url = pushURL
 	}
-	if err := g.checkPushURL(url, match[1]); err != nil {
+	if err := g.checkPushURL(url); err != nil {
 		return nil, err
 	}
 	api := &github{ctx: g.ctx, clock: clock, repo: match[1], pushURL: url, client: &http.Client{
