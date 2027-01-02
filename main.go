@@ -155,6 +155,13 @@ A betterleaks:allow comment exempts its line. Git LFS files always stop it.
 Arguments and environment values go into .github/workflows/gh-offload.yml.
 Use --allow on that path only for a false alarm. Never send credentials.
 
+The runner gets checked-out submodules at their local commits, including
+nested ones. Uninitialized submodules stay empty. Before pushing, offload
+fetches each commit over HTTPS without credentials. Submodule edits,
+private or unavailable repositories, unpushed commits and Git LFS files
+stop the push even with --allow. A checkout failure on the runner prints
+Git's error on stderr and returns 125.
+
 The command pushes a temporary offload/<id> branch. Other workflows that
 match the push can also run. Following to completion deletes the branch.
 After the run, stdout carries the command's combined output and stderr

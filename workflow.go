@@ -34,7 +34,7 @@ func architecture() string {
 	return runtime.GOARCH
 }
 
-func (o options) workflow(dir string) ([]byte, []string, error) {
+func (o options) workflow(dir string, modules []submodule) ([]byte, []string, error) {
 	env := map[string]string{}
 	for _, assignment := range o.env {
 		name, value, _ := strings.Cut(assignment, "=")
@@ -42,8 +42,11 @@ func (o options) workflow(dir string) ([]byte, []string, error) {
 	}
 	steps := []step{
 		{Uses: "actions/checkout@v4", With: map[string]any{"persist-credentials": false}},
-		{Name: "offload", Run: literal(shellCommand(o.command)), Dir: literal(dir), Env: env},
 	}
+	if len(modules) > 0 {
+		steps = append(steps, step{Name: "submodules", Run: literal(submoduleScript(modules))})
+	}
+	steps = append(steps, step{Name: "offload", Run: literal(shellCommand(o.command)), Dir: literal(dir), Env: env})
 	job := map[string]any{
 		"runs-on": []string{"self-hosted", "ci-fargate-spot", "ci-cpu-4", architecture(),
 			"ci-job-${{ github.run_id }}-${{ github.run_attempt }}-piece-${{ strategy.job-index }}"},
