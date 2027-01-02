@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -61,6 +63,82 @@ func TestMissingRunTimesOutTwoMinutesAfterPush(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(got.err), "\n")
 	contains(t, lines[len(lines)-1], "no result", "no matching run", "2 minutes", "Actions", "disabled", "limit")
 	excludes(t, got.err, "Ctrl-C", "started after", "gh auth status")
+}
+
+func TestDiscoveryDeadlineCutsOffLastListing(t *testing.T) {
+	for _, stage := range []string{"request", "body"} {
+		t.Run(stage, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			cutOff := false
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/actions/runs") {
+					return a.RoundTrip(req)
+				}
+				left := a.start.Add(2 * time.Minute).Sub(a.clock.Now())
+				if left > time.Second {
+					a.clock.Sleep(300 * time.Millisecond)
+					return response(200, `{"workflow_runs":[]}`), nil
+				}
+				cutOff = true
+				a.clock.Sleep(left)
+				if stage == "request" {
+					return nil, context.DeadlineExceeded
+				}
+				res := response(200, "")
+				res.Body = io.NopCloser(iotest.ErrReader(context.DeadlineExceeded))
+				return res, nil
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "true")
+			if elapsed := a.clock.Now().Sub(a.start); !cutOff || elapsed != 2*time.Minute || got.code != 125 || got.out != "" {
+				t.Fatalf("after %s, got %+v", elapsed, got)
+			}
+			contains(t, got.err, "no result", "no matching run", "2 minutes", "Actions", "disabled", "limit")
+			excludes(t, got.err, "network", "actions/runs")
+		})
+	}
+}
+
+func TestDiscoveryDeadlinePreservesFailureBeforeFinalRetry(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error
+		status int
+		want   string
+	}{
+		{"early timeout", context.DeadlineExceeded, 0, "Check the network connection"},
+		{"sign-in", errGHAuth, 0, "gh auth status"},
+		{"unavailable", nil, 503, "HTTP 503"},
+		{"rate limit", nil, 429, "rate limit"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/actions/runs") {
+					return a.RoundTrip(req)
+				}
+				switch elapsed := a.clock.Now().Sub(a.start); {
+				case elapsed < 118*time.Second:
+					return response(200, `{"workflow_runs":[]}`), nil
+				case elapsed < 119*time.Second:
+					if tt.err != nil {
+						return nil, tt.err
+					}
+					return response(tt.status, "raw detail"), nil
+				default:
+					a.clock.Sleep(2*time.Minute - elapsed)
+					return nil, context.DeadlineExceeded
+				}
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "true")
+			if elapsed := a.clock.Now().Sub(a.start); elapsed != 2*time.Minute || got.code != 125 || got.out != "" {
+				t.Fatalf("after %s, got %+v", elapsed, got)
+			}
+			contains(t, got.err, "no result", "earlier listings", tt.want)
+			excludes(t, got.err, "Actions may be disabled", "actions/runs", "raw detail")
+		})
+	}
 }
 
 func TestDiscoveryReportsSustainedAccessFailure(t *testing.T) {

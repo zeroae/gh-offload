@@ -40,6 +40,9 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 	for f.clock.Now().Sub(f.pushed) < startWait {
 		for _, number := range []int{1, older} {
 			page, err := api.runs(number)
+			if listed && err == errListDeadline {
+				break
+			}
 			if err != nil {
 				if listed {
 					err = fmt.Errorf("no matching run in earlier listings, %w", err)

@@ -251,6 +251,7 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		}
 	}
 	backoff, missing := time.Second, 0
+	var lastFailure error
 	for {
 		bounded := *client
 		if !api.deadline.IsZero() && !api.waitOnly {
@@ -299,10 +300,20 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 				err = failure
 			}
 			res.Body.Close()
-		} else if errors.Is(err, errGHAuth) {
+		}
+		// A hard deadline can shorten the final request, including the
+		// response body. Its expiry says nothing about network health.
+		if bounded.Timeout < client.Timeout && api.onDeadline == nil &&
+			errors.Is(err, context.DeadlineExceeded) && !api.clock.Now().Before(api.deadline) && api.ctx.Err() == nil {
+			if lastFailure != nil {
+				return nil, lastFailure
+			}
+			return nil, context.DeadlineExceeded
+		}
+		if errors.Is(err, errGHAuth) {
 			err = errGHAuth
 			retry = path != "" // Fail fast only on the initial repository check.
-		} else {
+		} else if res == nil || errors.Is(err, context.DeadlineExceeded) {
 			err = errNetwork
 		}
 		if res == nil || res.StatusCode != http.StatusNotFound {
@@ -317,6 +328,7 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 			}
 			return nil, waitErr
 		}
+		lastFailure = err
 	}
 }
 
@@ -324,6 +336,8 @@ type runPage struct {
 	Runs  []workflowRun `json:"workflow_runs"`
 	Total int           `json:"total_count"`
 }
+
+var errListDeadline = errors.New("time ran out listing GitHub runs. Check GitHub status and try again")
 
 func (api *github) runs(number int) (runPage, error) {
 	var page runPage
@@ -335,6 +349,8 @@ func (api *github) runs(number int) (runPage, error) {
 	// request paths or details from the response.
 	var status githubStatus
 	switch {
+	case err == context.DeadlineExceeded:
+		return runPage{}, errListDeadline
 	case errors.Is(err, errGHAuth):
 		return runPage{}, errGHAuth
 	case errors.Is(err, errNetwork):
