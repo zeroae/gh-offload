@@ -522,14 +522,18 @@ func TestBrokenWindowDownloadsKeepCompleteLinesWhenRecoveryIsUnavailable(t *test
 func TestInterruptedWindowKeepsCompleteLinesAcrossShorterRetries(t *testing.T) {
 	const first = stamp + "offload-from 0\n" + stamp + "::stop-commands::***\n" + stamp + "first\n"
 	const saved = first + stamp + "saved\n"
+	const partial = saved + stamp + "::"
+	const complete = saved + stamp + "::***::no-newline\n"
 	const cancelled = `[{"annotation_level":"failure","message":"The run was canceled by @example."}]`
 	for _, tc := range []struct {
-		name, conclusion, retry, annotations, command, want string
-		code                                                int
+		name, conclusion, broken, retry, annotations, command, want string
+		code                                                        int
 	}{
-		{"missing log", "cancelled", stamp + "##[endgroup]\n", timeoutAnnotations, "", "first\nsaved\n", 124},
-		{"overlap", "failure", first + stamp + "sa", cancelled, "first\nsaved\n::more\n", "first\nsaved\n::more\n", 130},
-		{"final fragment", "cancelled", saved + stamp + "::***::no-newline\n", cancelled, "first\nsaved\n", "first\nsaved", 130},
+		{"missing log", "cancelled", partial, stamp + "##[endgroup]\n", timeoutAnnotations, "", "first\nsaved\n", 124},
+		{"overlap", "failure", partial, first + stamp + "sa", cancelled, "first\nsaved\n::more\n", "first\nsaved\n::more\n", 130},
+		{"final fragment", "cancelled", partial, complete, cancelled, "first\nsaved\n", "first\nsaved", 130},
+		{"marker on first read", "cancelled", complete, saved, cancelled, "first\nsaved\n", "first\nsaved", 130},
+		{"marker without fallback", "cancelled", complete, saved, timeoutAnnotations, "", "first\nsaved", 124},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo(t)
@@ -542,7 +546,7 @@ func TestInterruptedWindowKeepsCompleteLinesAcrossShorterRetries(t *testing.T) {
 				case strings.HasSuffix(req.URL.Path, "/steps/5/logs"):
 					reads++
 					if reads == 1 {
-						res := response(200, saved+stamp+"::")
+						res := response(200, tc.broken)
 						res.Body = io.NopCloser(io.MultiReader(res.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
 						return res, nil
 					}
@@ -563,11 +567,13 @@ func TestInterruptedWindowKeepsCompleteLinesAcrossShorterRetries(t *testing.T) {
 			if reads != 2 || code != tc.code || out.String() != tc.want {
 				t.Fatalf("after %d window reads got %d, stdout %q, stderr %q", reads, code, out.String(), stderr.String())
 			}
+			lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
 			if tc.command == "" {
-				contains(t, stderr.String(), "output may be incomplete", "timed out (1m limit, 124)")
+				contains(t, stderr.String(), "output may be incomplete")
+				contains(t, lines[len(lines)-1], "timed out (1m limit, 124)")
 			} else {
 				excludes(t, stderr.String(), "output may be incomplete")
-				contains(t, stderr.String(), "cancelled on GitHub (130)")
+				contains(t, lines[len(lines)-1], "cancelled on GitHub (130)")
 			}
 		})
 	}

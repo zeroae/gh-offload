@@ -298,42 +298,36 @@ func (w outputWindow) replaySize() int {
 // A failed download can be retried until we commit any bytes to stdout.
 // If every attempt breaks, retain the longest prefix of whole lines.
 func (f *follower) readWindow(id int64, step jobStep) outputWindow {
-	var best outputWindow
-	_, err := f.api.stepLog(id, step.Number, func(log io.Reader) error {
+	best := outputWindow{cut: true}
+	f.api.stepLog(id, step.Number, func(log io.Reader) error {
 		var body bytes.Buffer
 		readErr := readLog(log, step.Conclusion != "success", func(line string) error {
 			_, err := body.WriteString(line)
 			return err
 		})
 		window, err := parseWindow(body.Bytes())
+		// A read can fail after the closing marker. At equal lengths
+		// only a framed copy tells us whether to keep the last newline.
+		if n, saved := window.replaySize(), best.replaySize(); err == nil &&
+			(n > saved || n == saved && (best.cut || !window.cut)) {
+			best = window
+		}
 		// An interrupted shell can stop before either marker. End retries
 		// on a finished download without losing a longer prefix.
 		if readErr == nil && step.Conclusion != "success" {
-			if err != nil || window.replaySize() < best.replaySize() {
-				best.cut = true
-			} else {
-				best = window
-			}
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if readErr == nil && !window.cut {
-			best = window
-			return nil
-		}
-		if window.replaySize() > best.replaySize() {
-			best = window
-		}
 		if readErr != nil {
 			return readErr
 		}
-		return errors.New("missing output window resume marker")
+		if window.cut {
+			return errors.New("missing output window resume marker")
+		}
+		return nil
 	})
-	if err != nil {
-		best.cut = true
-	}
 	return best
 }
 
