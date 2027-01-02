@@ -13,13 +13,14 @@ import (
 func TestUnreadableWindowWaitsForTheFinishedCommandAndShowsOnlyUnseenLines(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r), windows: []windowLog{
-		{10 * time.Second, windowBody(stamp + "start\n")},
-		{10 * time.Second, windowBody(stamp + "same\n")},
+		{10 * time.Second, windowAt(0, stamp+"::debug::detail\n"+stamp+"start\n")},
+		{10 * time.Second, windowAt(2, stamp+"::add-mask::***\n"+stamp+"same\n")},
 		{10 * time.Second, ""},
-		{10 * time.Second, windowBody(stamp + "later\n")},
-		{30 * time.Second, windowBody("")},
+		{10 * time.Second, windowAt(7, stamp+"later\n")},
+		{30 * time.Second, windowAt(8, stamp+"last")},
 	}}
-	const prefix = "start\nsame\n"
+	// The command log omits workflow commands that replay shows literally.
+	const prefix = "::debug::detail\nstart\n::add-mask::***\nsame\n"
 	const tail = "same\n\x1b[31mred\x1b[0m\n::***::\nlater\nlast"
 	var out, stderr bytes.Buffer
 	attempts := 0
@@ -48,6 +49,59 @@ func TestUnreadableWindowWaitsForTheFinishedCommandAndShowsOnlyUnseenLines(t *te
 	contains(t, stderr.String(), "exit 0 after")
 	if r.remote("for-each-ref", "refs/heads/offload/") != "" {
 		t.Fatal("left the completed Offload branch behind")
+	}
+}
+
+func TestGapKeepsLaterWindowsAndTheirFinalFragment(t *testing.T) {
+	for _, tc := range []struct {
+		name, command, recovered string
+		code                     int
+	}{
+		{"missing log", "", "", 0},
+		{"missing command", "", "", 125},
+		{"short", "first\nsecond\n", "second\n", 0},
+		{"hidden", "first\nsecond\nsame\nsame\n", "second\n", 0},
+		{"overlap", "first\nsecond\nthird\nsame\nsame\n", "second\nthird\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRepo(t)
+			w := &windowRun{actions: newActions(r), windows: []windowLog{
+				{10 * time.Second, windowAt(0, stamp+"first\n")},
+				{10 * time.Second, ""},
+				{10 * time.Second, ""},
+				{10 * time.Second, windowAt(3, stamp+"same\n")},
+				{10 * time.Second, windowAt(4, stamp+"same")},
+			}}
+			if tc.name == "hidden" {
+				// A third record, ::debug::, was only in the missing window.
+				w.windows[3].body = strings.Replace(w.windows[3].body, "offload-from 3", "offload-from 3 1", 1)
+			}
+			w.omit = func(n int) bool { return n == 4 && tc.name == "missing command" }
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/steps/6/logs"), strings.HasSuffix(req.URL.Path, "/steps/7/logs"):
+					return response(404, ""), nil
+				case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
+					if tc.name == "missing command" || w.clock.Now().Sub(w.start) < 55*time.Second {
+						t.Fatal("read command log without a conclusion")
+					}
+					if tc.command != "" {
+						return response(200, tc.command), nil
+					}
+					return response(404, ""), nil
+				}
+				return w.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, w.clock, "--", "./test")
+			if got.out != "first\n"+tc.recovered+"same\nsame" || got.code != tc.code {
+				t.Fatalf("got %d, stdout %q", got.code, got.out)
+			}
+			if tc.name == "overlap" {
+				excludes(t, got.err, "output may be incomplete")
+			} else {
+				contains(t, got.err, "output may be incomplete")
+			}
+		})
 	}
 }
 
@@ -111,11 +165,11 @@ func TestMissingWindowMetadataHoldsLaterOutput(t *testing.T) {
 		t.Run(missing, func(t *testing.T) {
 			r := newRepo(t)
 			w := &windowRun{actions: newActions(r), windows: []windowLog{
-				{10 * time.Second, windowBody(stamp + "first\n")},
-				{10 * time.Second, windowBody(stamp + "second\n")},
-				{10 * time.Second, windowBody(stamp + "third\n")},
-				{30 * time.Second, windowBody(stamp + "fourth\n")},
-			}, rest: windowBody(stamp + "rest\n")}
+				{10 * time.Second, windowAt(0, stamp+"first\n")},
+				{10 * time.Second, windowAt(1, stamp+"second\n")},
+				{10 * time.Second, windowAt(2, stamp+"third\n")},
+				{30 * time.Second, windowAt(3, stamp+"fourth\n")},
+			}, rest: windowAt(4, stamp+"rest\n")}
 			var out, stderr bytes.Buffer
 			w.omit = func(number int) bool {
 				switch missing {
@@ -157,7 +211,7 @@ func interruptedPiece(t *testing.T, command, rest, annotations string) result {
 		w.windows = append(w.windows, windowLog{10 * time.Second, windowBody("")})
 	}
 	w.windows = append(w.windows,
-		windowLog{10 * time.Second, windowBody(stamp + "first\n")},
+		windowLog{10 * time.Second, windowAt(0, stamp+"first\n")},
 		windowLog{10 * time.Second, stamp + "::stop-commands::***\n" + stamp + "same\n" + stamp + "##[error]The operation was canceled.\n"})
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		switch {
@@ -181,18 +235,14 @@ func interruptedPiece(t *testing.T, command, rest, annotations string) result {
 	return got
 }
 
-func TestTimeoutKeepsCutWindowAndLinesBeyondTheCommandLog(t *testing.T) {
-	for _, command := range []string{stamp + "first\n" + stamp + "same\n", ""} {
-		got := interruptedPiece(t, command, windowBody(stamp+"same\n"+stamp+"after\n"), timeoutAnnotations)
-		if got.code != 124 || got.out != "first\nsame\nsame\nafter\n" {
-			t.Fatalf("got %+v", got)
-		}
-		lines := strings.Split(strings.TrimSpace(got.err), "\n")
-		contains(t, lines[len(lines)-1], "timed out (1m limit, 124)")
-		if command == "" {
-			contains(t, got.err, "step log", "output")
-		}
+func TestTimeoutKeepsCutWindowAndRemainderWithoutTheCommandLog(t *testing.T) {
+	got := interruptedPiece(t, "", windowAt(3, stamp+"same\n"+stamp+"after\n"), timeoutAnnotations)
+	if got.code != 124 || got.out != "first\nsame\nsame\nafter\n" {
+		t.Fatalf("got %+v", got)
 	}
+	lines := strings.Split(strings.TrimSpace(got.err), "\n")
+	contains(t, lines[len(lines)-1], "timed out (1m limit, 124)")
+	contains(t, got.err, "step log", "output")
 }
 
 // If a window was killed while printing a chunk, the saved position can
@@ -206,7 +256,7 @@ func TestFinalStepReportsWhereItContinuesAfterACutWrite(t *testing.T) {
 	}
 	script := `d=$RUNNER_TEMP/offload
 printf 'first\nsame\nsame\nsame\nlast' > "$d/log"
-echo 6 > "$d/pos"
+echo '6 1' > "$d/pos"
 # Cancellation killed the background process before it could signal done.
 ` + steps[len(steps)-1].Run
 	raw, err := shellStep(t, dir, script).Output()
@@ -233,7 +283,7 @@ func TestInterruptedCommandFillsOnlyTheGapBeforeTheFinalStep(t *testing.T) {
 		t.Run(tc.last, func(t *testing.T) {
 			// Line four is in both logs. Line five was only recorded by rest.
 			cmd := stamp + "first\n" + stamp + "same\n" + stamp + "missing\n" + stamp + "same\n"
-			rest := stamp + "offload-from 3\n" + stamp + "::stop-commands::***\n" + stamp + "same\n" + stamp + "same\n" + stamp + "::***::\n"
+			rest := windowAt(3, stamp+"same\n"+stamp+"same\n")
 			got := interruptedPiece(t, cmd, rest, tc.annotations)
 			if got.code != tc.code || got.out != "first\nsame\nmissing\nsame\nsame\n" {
 				t.Fatalf("got %+v", got)
@@ -246,7 +296,7 @@ func TestInterruptedCommandFillsOnlyTheGapBeforeTheFinalStep(t *testing.T) {
 }
 
 func TestTimeoutExplainsMissingLinesWhenTheCommandLogEndsEarly(t *testing.T) {
-	rest := stamp + "offload-from 4\n" + stamp + "::stop-commands::***\n" + stamp + "after\n" + stamp + "::***::\n"
+	rest := windowAt(4, stamp+"after\n")
 	got := interruptedPiece(t, stamp+"first\n"+stamp+"same\n"+stamp+"third\n", rest, timeoutAnnotations)
 	if got.code != 124 || got.out != "first\nsame\nthird\nafter\n" {
 		t.Fatalf("got %+v", got)
@@ -275,7 +325,7 @@ func TestGapPreservesTheCommandResult(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo(t)
 			w := &windowRun{actions: newActions(r), windows: []windowLog{
-				{10 * time.Second, windowBody(stamp + "first\n")},
+				{10 * time.Second, windowAt(0, stamp+"first\n")},
 				{10 * time.Second, ""},
 			}}
 			w.exit = tc.exit
@@ -325,7 +375,7 @@ func TestPartialLocalWriteDoesNotReplayOrCancel(t *testing.T) {
 	for _, writeErr := range []error{io.ErrClosedPipe, nil} {
 		r := newRepo(t)
 		w := &windowRun{actions: newActions(r), windows: []windowLog{
-			{10 * time.Second, windowBody(stamp + "first\n")},
+			{10 * time.Second, windowAt(0, stamp+"first\n")},
 			{10 * time.Second, windowBody(stamp + "next\n")},
 		}}
 		out := &cutWriter{err: writeErr}
@@ -349,13 +399,7 @@ func TestRepeatedPollAndLogFailuresStayWithinHourlyRequestLimit(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r)}
 	for i := range 75 {
-		duration := time.Minute
-		if i < 6 {
-			duration = 10 * time.Second
-		} else if i < 24 {
-			duration = 30 * time.Second
-		}
-		w.windows = append(w.windows, windowLog{duration, windowBody(stamp + "same\n")})
+		w.windows = append(w.windows, windowLog{windowDuration(i), windowAt(i, stamp+"same\n")})
 	}
 	w.exit = 7
 	var times []time.Time
@@ -388,8 +432,8 @@ func TestRepeatedPollAndLogFailuresStayWithinHourlyRequestLimit(t *testing.T) {
 func TestMissingCommandMetadataCannotTurnAWindowNamedOffloadIntoSuccess(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r), windows: []windowLog{
-		{10 * time.Second, windowBody(stamp + "first\n")},
-		{10 * time.Second, windowBody(stamp + "second\n")},
+		{10 * time.Second, windowAt(0, stamp+"first\n")},
+		{10 * time.Second, windowAt(1, stamp+"second\n")},
 	}}
 	w.exit = 7
 	// Even the first poll lacks both the preparation and command steps.
@@ -402,40 +446,34 @@ func TestMissingCommandMetadataCannotTurnAWindowNamedOffloadIntoSuccess(t *testi
 	excludes(t, got.err, "exit 0")
 }
 
-func TestCancelledBeforeWindowOpensDoesNotRetryItsCompletedLog(t *testing.T) {
-	r := newRepo(t)
-	w := &windowRun{actions: newActions(r), cancelled: true, lastWindowConclusion: "cancelled",
-		windows: []windowLog{{time.Minute, stamp + "##[endgroup]\n" + stamp + "##[error]The operation was canceled.\n"}}}
-	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		switch {
-		case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
-			return response(200, stamp+"before timeout\n"), nil
-		case strings.HasSuffix(req.URL.Path, "/annotations"):
-			return response(200, timeoutAnnotations), nil
-		}
-		return w.RoundTrip(req)
-	})
-	got := invoke(r.dir, transport, w.clock, "--timeout", "1", "--", "./slow")
-	if elapsed := w.clock.Now().Sub(w.start); elapsed > 71*time.Second || got.code != 124 || got.out != "before timeout\n" {
-		t.Fatalf("after %s got %d, stdout %q", elapsed, got.code, got.out)
-	}
-}
-
 func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
-	r := newRepo(t)
-	w := &windowRun{actions: newActions(r), cancelled: true}
-	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		switch {
-		case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
-			return response(200, stamp+"before cancellation\n"+stamp+"##[error]The operation was canceled.\n"), nil
-		case strings.HasSuffix(req.URL.Path, "/annotations"):
-			return response(200, `[{"annotation_level":"failure","message":"The run was canceled by @example."}]`), nil
-		}
-		return w.RoundTrip(req)
-	})
-	got := invoke(r.dir, transport, w.clock, "--", "./test")
-	if got.code != 130 || got.out != "before cancellation\n" {
-		t.Fatalf("got %+v", got)
+	for _, tc := range []struct {
+		name, body, conclusion, prefix string
+	}{
+		{"all skipped", "", "", ""},
+		{"between windows", windowAt(0, stamp+"shown\n"), "success", "shown\n"},
+		{"before stop marker", stamp + "##[endgroup]\n" + stamp + "##[error]The operation was canceled.\n", "cancelled", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRepo(t)
+			w := &windowRun{actions: newActions(r), cancelled: true, lastWindowConclusion: tc.conclusion}
+			if tc.body != "" {
+				w.windows = []windowLog{{10 * time.Second, tc.body}}
+			}
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
+					return response(200, tc.prefix+stamp+"before cancellation\n"+stamp+"##[error]The operation was canceled.\n"), nil
+				case strings.HasSuffix(req.URL.Path, "/annotations"):
+					return response(200, `[{"annotation_level":"failure","message":"The run was canceled by @example."}]`), nil
+				}
+				return w.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, w.clock, "--", "./test")
+			if elapsed := w.clock.Now().Sub(w.start); elapsed > 18*time.Second || got.code != 130 || got.out != tc.prefix+"before cancellation\n" {
+				t.Fatalf("after %s got %+v", elapsed, got)
+			}
+		})
 	}
 }
 
@@ -472,9 +510,9 @@ func TestBrokenWindowDownloadsKeepCompleteLinesWhenRecoveryIsUnavailable(t *test
 func TestFinalWindowAfterMissingMetadataKeepsTheLastFragment(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r), windows: []windowLog{
-		{10 * time.Second, windowBody(stamp + "first\n")},
+		{10 * time.Second, windowAt(0, stamp+"first\n")},
 		{10 * time.Second, windowBody(stamp + "same\n")},
-	}, rest: stamp + "offload-from 2\n" + stamp + "::stop-commands::***\n" + stamp + "same\n" + stamp + "::***::no-newline\n"}
+	}, rest: windowAt(2, stamp+"same")}
 	w.omit = func(n int) bool { return n == 6 }
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/steps/4/logs") {
@@ -491,8 +529,8 @@ func TestFinalWindowAfterMissingMetadataKeepsTheLastFragment(t *testing.T) {
 func TestRemainderDoesNotWaitForPostJobCleanup(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r), windows: []windowLog{
-		{10 * time.Second, windowBody(stamp + "first\n")},
-	}, rest: windowBody(stamp + "rest\n")}
+		{10 * time.Second, windowAt(0, stamp+"first\n")},
+	}, rest: windowAt(1, stamp+"rest\n")}
 	var out, stderr bytes.Buffer
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/24/jobs") && w.clock.Now().Sub(w.start) >= 25*time.Second && out.String() != "first\nrest\n" {

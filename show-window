@@ -5,14 +5,10 @@ set -e
 export LC_ALL=C
 d=$RUNNER_TEMP/offload
 until=$((SECONDS + $1))
-from=$(cat "$d/pos")
-# A cancellation can stop cat before we save its new offset. Let the
-# follower align this last window with output it may already have seen.
-if [ "$2" = rest ]; then
-  # The runner reads CRLF, CR and LF as single record separators.
-  records=$(head -c "$from" "$d/log" | tr '\000' x | awk '{ sub(/\r$/, ""); n += 1 + gsub(/\r/, "") } END { print n+0 }')
-  echo "offload-from $records"
-fi
+# Save byte and record positions together. A cancellation can stop cat
+# before either advances, so the next window can overlap this one.
+read -r from records hidden < "$d/pos"
+echo "offload-from $records${hidden:+ $hidden}"
 token=offload-$RANDOM$RANDOM$RANDOM
 suffix=
 echo "::stop-commands::$token"
@@ -42,7 +38,13 @@ while :; do
       if [ -n "$suffix" ]; then printf '\n' >> "$d/lines"; fi
       cat "$d/lines"
       from=$size
-      echo "$from" > "$d/next"
+      # Count CRLF, CR and LF once, including commands hidden outside
+      # stop-commands. Keep the original bytes for replay above.
+      tr '\000' '\001' < "$d/lines" | awk '{ sub(/\r$/, ""); gsub(/\r/, "\n"); print }' > "$d/records"
+      records=$((records + $(wc -l < "$d/records")))
+      count=$(grep -Eic '^[[:blank:]]*::(debug|add-mask)::' "$d/records" || :)
+      if [ "$count" -gt 0 ]; then hidden=$((hidden + count)); fi
+      echo "$from $records $hidden" > "$d/next"
       mv "$d/next" "$d/pos"
     fi
   fi
@@ -54,8 +56,8 @@ while :; do
   sleep 1
 done
 echo "::$token::$suffix"
-if [ -s "$d/lines" ]; then
-  line=$(tr -d '\000' < "$d/lines" | sed $'s/\r$//' | tr '\r' '\n' | tail -n 1 | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037' | cut -c 1-200)
+if [ -s "$d/records" ]; then
+  line=$(tail -n 1 "$d/records" | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037' | cut -c 1-200)
   echo "OFFLOAD_LINE=$line" >> "$GITHUB_ENV"
 fi
 if "$done"; then echo 'OFFLOAD_DONE=1' >> "$GITHUB_ENV"; fi

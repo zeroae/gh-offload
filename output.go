@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,6 +14,10 @@ import (
 
 // The 124 timed windows are followed by wait and one final window.
 const restOffset = windowCount + 2
+
+// Actions consumes these in the command log. Inside stop-commands the
+// same records are literal output and count toward window positions.
+var hiddenCommand = regexp.MustCompile(`(?im)^[ \t]*::(?:debug|add-mask)::`)
 
 // Count output records, including a final fragment. Matching by content
 // would lose real repetitions when switching from windows to the command.
@@ -28,6 +33,7 @@ func (f *follower) writeOutput(lines []byte) error {
 		return io.ErrShortWrite
 	}
 	f.shown += bytes.Count(lines, []byte("\n"))
+	f.hidden += len(hiddenCommand.FindAllIndex(lines, -1))
 	if lines[n-1] != '\n' {
 		f.shown++
 	}
@@ -75,87 +81,130 @@ func (f *follower) showWindows(p job) error {
 		f.lastWindow = s.Number
 	}
 	// The command and final window can finish before the run ends.
-	if !f.completed && rest.Status != "completed" {
+	ended := command.Conclusion == "success" || command.Conclusion == "failure" ||
+		command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
+	if !f.completed && (!ended || rest.Status != "completed") {
 		return nil
 	}
-	switch command.Conclusion {
-	case "success", "failure", "cancelled", "timed_out":
-		if err := f.finishOutput(p.ID, command, rest); err != nil {
-			return err
-		}
-		f.lastWindow = f.commandNumber + restOffset
+	if command.Conclusion == "skipped" {
+		return nil
 	}
+	if !ended {
+		command = jobStep{} // Never probe a running or missing command.
+	}
+	if err := f.finishOutput(p, command); err != nil {
+		return err
+	}
+	f.lastWindow = f.commandNumber + restOffset
 	return nil
 }
 
-// The step after wait can include lines printed after GitHub closed
-// the cancelled command's log. Keep them even if a window was cut.
-func (f *follower) finishOutput(id int64, command, rest jobStep) error {
+// Open the command log on the first gap. Pull only up to the next
+// window's position (-1 for EOF), sharing one stream across gaps.
+func (f *follower) commandLog(id int64, command jobStep) (fill func(int) error, closeLog func()) {
+	var logErr error
+	next, stop := iter.Pull(func(yield func(string) bool) {
+		if command.Number == 0 {
+			logErr = errors.New("missing command conclusion")
+			return
+		}
+		logErr = f.streamStep(id, command, func(line string) error {
+			if !yield(line) {
+				return io.EOF
+			}
+			return nil
+		})
+	})
+	index := 0
+	fill = func(until int) error {
+		for until < 0 || f.shown < until {
+			line, ok := next()
+			if !ok {
+				if err := f.api.ctx.Err(); err != nil {
+					return err
+				}
+				if logErr != nil || f.shown < until {
+					fmt.Fprintln(f.stderr, "  output may be incomplete: cannot recover missing lines from the command step log")
+					f.shown = max(f.shown, until)
+				}
+				break
+			}
+			index++
+			if index+f.hidden > f.shown {
+				if err := f.writeOutput([]byte(line)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return fill, stop
+}
+
+// Prefer the replay windows, which know the final line ending. A cut
+// write may overlap the next window if its position was not saved.
+func (f *follower) finishOutput(p job, command jobStep) error {
+	fill, closeLog := f.commandLog(p.ID, command)
+	defer closeLog()
 	interrupted := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
-	gap := f.gap || f.lastWindow < command.Number+windowCount
-	var tail outputWindow
-	switch {
-	case rest.Conclusion == "skipped":
-		// The command finished in an earlier window.
-	case rest.Status != "completed":
-		gap = true
-	default:
-		tail = f.readWindow(id, rest)
+	gap, last := f.gap, f.lastWindow
+	for _, s := range p.Steps {
+		offset := s.Number - f.commandNumber
+		if s.Number <= last || offset > restOffset || offset == restOffset-1 {
+			continue
+		}
+		final := offset == restOffset
+		if final {
+			last++ // wait has no output
+		}
+		gap = gap || s.Number != last+1
+		last = s.Number
+		if s.Status != "completed" {
+			gap = true
+			continue
+		}
+		if s.Conclusion == "skipped" {
+			// Cancellation can skip the remainder between timed windows.
+			gap = gap || final && interrupted
+			continue
+		}
+		window := f.readWindow(p.ID, s)
 		if err := f.api.ctx.Err(); err != nil {
 			return err
 		}
-		if tail.cut {
-			gap = true
-			if interrupted {
-				fmt.Fprintln(f.stderr, "  output may be incomplete: could not read the final window")
+		if window.positioned {
+			// A missing window can itself contain records the runner hid.
+			if window.hidden > f.hidden {
+				fmt.Fprintln(f.stderr, "  output may be incomplete: the command log omitted workflow commands")
+				f.shown += window.hidden - f.hidden
+				f.hidden = window.hidden
 			}
-		} else if tail.positioned {
-			gap = tail.from > f.shown
+			if err := fill(window.from); err != nil {
+				return err
+			}
+			for i := window.from; i < f.shown && len(window.lines) > 0; i++ {
+				_, window.lines, _ = bytes.Cut(window.lines, []byte("\n"))
+			}
+		} else if gap && len(window.lines) > 0 {
+			// Without a position we can only use one source for the suffix.
+			before := f.shown
+			if err := fill(-1); err != nil {
+				return err
+			}
+			if f.shown > before && !interrupted {
+				return nil
+			}
 		}
-	}
-	if gap {
-		if err := f.fillGap(id, command, tail); err != nil {
+		if err := f.writeOutput(window.lines); err != nil {
 			return err
 		}
-		// Without a position, only a cancelled command can have more
-		// output after its own log ends.
-		if !tail.positioned && !interrupted {
-			return nil
+		gap = window.cut
+		if final && gap && interrupted {
+			fmt.Fprintln(f.stderr, "  output may be incomplete: could not read the final window")
 		}
 	}
-	// The last window can start before the end of the command log,
-	// or before the end of a chunk the interrupted window printed.
-	if tail.positioned {
-		for i := tail.from; i < f.shown && len(tail.lines) > 0; i++ {
-			_, tail.lines, _ = bytes.Cut(tail.lines, []byte("\n"))
-		}
-	}
-	return f.writeOutput(tail.lines)
-}
-
-// Stream only the missing records. A complete final window knows
-// whether the last line had a newline, even if GitHub supplied one.
-func (f *follower) fillGap(id int64, command jobStep, tail outputWindow) error {
-	var writeErr error
-	index := 0
-	err := f.streamStep(id, command, func(line string) error {
-		index++
-		if index <= f.shown || tail.positioned && !tail.cut && index > tail.from {
-			return nil
-		}
-		writeErr = f.writeOutput([]byte(line))
-		return writeErr
-	})
-	if writeErr != nil {
-		return writeErr
-	}
-	if err != nil {
-		if f.api.ctx.Err() != nil {
-			return f.api.ctx.Err()
-		}
-		fmt.Fprintln(f.stderr, "  output may be incomplete: cannot read the command step log")
-	} else if tail.positioned && f.shown < tail.from {
-		fmt.Fprintln(f.stderr, "  output may be incomplete: the command log ends before the final window")
+	if (gap || last < f.commandNumber+restOffset) && (command.Number != 0 || last > f.commandNumber) {
+		return fill(-1)
 	}
 	return nil
 }
@@ -173,6 +222,7 @@ type outputWindow struct {
 	lines      []byte
 	cut        bool
 	from       int
+	hidden     int
 	positioned bool
 }
 
@@ -188,17 +238,13 @@ func (f *follower) readWindow(id int64, step jobStep) outputWindow {
 		})
 		window, err := parseWindow(body.Bytes())
 		// A cancelled shell can stop before it prints either marker.
-		if readErr == nil && step.Conclusion != "success" {
+		if readErr == nil && (step.Conclusion != "success" || err == nil && !window.cut) {
 			best = window
 			best.cut = window.cut || err != nil
 			return nil
 		}
 		if err != nil {
 			return err
-		}
-		if readErr == nil && !window.cut {
-			best = window
-			return nil
 		}
 		if len(window.lines) > len(best.lines) {
 			best = window
@@ -218,9 +264,16 @@ func parseWindow(body []byte) (outputWindow, error) {
 	var window outputWindow
 	open, lines, ok := bytes.Cut(body, []byte("\n"))
 	if at, found := strings.CutPrefix(string(open), "offload-from "); found {
-		n, err := strconv.Atoi(strings.TrimSpace(at))
+		position, hidden, hasHidden := strings.Cut(strings.TrimSpace(at), " ")
+		n, err := strconv.Atoi(position)
 		if err != nil || n < 0 {
 			return outputWindow{}, errors.New("invalid output window position")
+		}
+		if hasHidden {
+			window.hidden, err = strconv.Atoi(hidden)
+			if err != nil || window.hidden < 0 || window.hidden > n {
+				return outputWindow{}, errors.New("invalid hidden record count")
+			}
 		}
 		window.from, window.positioned = n, true
 		open, lines, ok = bytes.Cut(lines, []byte("\n"))

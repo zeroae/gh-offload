@@ -115,7 +115,7 @@ var prepareOutput = `d="$RUNNER_TEMP/offload"
 mkdir "$d"
 mkfifo "$d/pipe"
 : > "$d/log"
-echo 0 > "$d/pos"
+echo '0 0' > "$d/pos"
 cat > "$d/show-window" <<'OFFLOAD_EOF'
 ` + showWindow + "OFFLOAD_EOF\n"
 

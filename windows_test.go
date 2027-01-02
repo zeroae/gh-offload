@@ -119,15 +119,15 @@ func TestRunnerDrainsOutputWithoutWaitingForAnInheritedPipe(t *testing.T) {
 func TestRunnerCountsCRLFAndBareCRAcrossWindows(t *testing.T) {
 	steps := pushedSteps(t, "true")
 	raw, err := shellStep(t, t.TempDir(), steps[1].Run+`
-printf 'one\rtwo\r\nthree\rfour\r' > "$d/log"
+printf 'one\r::debug::two\r\nthree\rfour\r' > "$d/log"
 bash "$d/show-window" 0
 printf '\nfive\r' >> "$d/log"
 touch "$d/done"
 `+steps[len(steps)-1].Run).CombinedOutput()
 	// The runner reads CRLF, CR and LF as single line endings.
 	records := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(raw))
-	if err != nil || !strings.Contains(records, "\none\ntwo\nthree\n::") ||
-		!strings.Contains(records, "\noffload-from 3\n") || !strings.Contains(records, "\nfour\nfive\n::") || strings.Contains(records, "no-newline") {
+	if err != nil || !strings.Contains(records, "\none\n::debug::two\nthree\n::") ||
+		!strings.Contains(records, "\noffload-from 3 1\n") || !strings.Contains(records, "\nfour\nfive\n::") || strings.Contains(records, "no-newline") {
 		t.Fatalf("replay %q (%v)", raw, err)
 	}
 }
@@ -142,7 +142,7 @@ bash "$d/show-window" 0
 printf 'b\0' >> "$d/log"
 touch "$d/done"
 `+steps[len(steps)-1].Run).CombinedOutput()
-	if err != nil || !bytes.Contains(raw, []byte("\na\x00b\x00\n::")) || !bytes.HasSuffix(raw, []byte("::no-newline\n")) {
+	if err != nil || bytes.Contains(raw, []byte("warning:")) || !bytes.Contains(raw, []byte("\na\x00b\x00\n::")) || !bytes.HasSuffix(raw, []byte("::no-newline\n")) {
 		t.Fatalf("replay %q (%v)", raw, err)
 	}
 }
@@ -189,6 +189,9 @@ exit 7`)
 		t.Fatal(err)
 	}
 	scanner := bufio.NewScanner(out)
+	if !scanner.Scan() || scanner.Text() != "offload-from 0" {
+		t.Fatalf("first window position: %q", scanner.Text())
+	}
 	if !scanner.Scan() || !strings.HasPrefix(scanner.Text(), "::stop-commands::") {
 		t.Fatalf("missing stop marker: %q", scanner.Text())
 	}
@@ -224,9 +227,10 @@ exit 7`)
 	if err := command.Wait(); err == nil || command.ProcessState.ExitCode() != 7 || log.String() != "::error::first\n"+second+"\npartial\nlast" {
 		t.Fatalf("command: %v, log %q", err, log.String())
 	}
-	open, body, _ := strings.Cut(string(tail), "\n")
+	position, replay, _ := strings.Cut(string(tail), "\n")
+	open, body, _ := strings.Cut(replay, "\n")
 	token, ok := strings.CutPrefix(open, "::stop-commands::")
-	if !ok || token == "" || body != "partial\nlast\n::"+token+"::no-newline\n" {
+	if position != "offload-from 2" || !ok || token == "" || body != "partial\nlast\n::"+token+"::no-newline\n" {
 		t.Fatalf("second window: %q", tail)
 	}
 	contains(t, env(), "OFFLOAD_LINE=last\n", "OFFLOAD_DONE=1\n")
@@ -340,6 +344,15 @@ func windowBody(lines string) string {
 		stamp + "::stop-commands::***\n" + lines + stamp + "::***::\n"
 }
 
+func windowAt(from int, lines string) string {
+	resume := "::***::\n"
+	if lines != "" && !strings.HasSuffix(lines, "\n") {
+		lines += "\n"
+		resume = "::***::no-newline\n"
+	}
+	return stamp + fmt.Sprintf("offload-from %d\n", from) + stamp + "::stop-commands::***\n" + lines + stamp + resume
+}
+
 type outputClock struct {
 	*testClock
 	beforeWait func()
@@ -356,7 +369,7 @@ func TestFinishedWindowsReachRedirectedStdoutDuringThePiece(t *testing.T) {
 		{10 * time.Second, windowBody(stamp + "first\n")},
 		{10 * time.Second, windowBody(stamp + "second\n")},
 		{10 * time.Second, windowBody(stamp + "third\n")},
-	}, rest: windowBody(stamp + "remainder\n")}
+	}, rest: windowAt(3, stamp+"remainder\n")}
 	out, err := os.CreateTemp(t.TempDir(), "out")
 	if err != nil {
 		t.Fatal(err)
@@ -418,15 +431,21 @@ func TestWindowBurstPreservesCommandDataAndFinalFragment(t *testing.T) {
 	}
 }
 
+func windowDuration(i int) time.Duration {
+	if i < 6 {
+		return 10 * time.Second
+	}
+	if i < 24 {
+		return 30 * time.Second
+	}
+	return time.Minute
+}
+
 func TestQuietPieceShowsOutputAfterTenMinutes(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r)}
 	for i := range 24 {
-		duration := 30 * time.Second
-		if i < 6 {
-			duration = 10 * time.Second
-		}
-		w.windows = append(w.windows, windowLog{duration, windowBody("")})
+		w.windows = append(w.windows, windowLog{windowDuration(i), windowAt(0, "")})
 	}
 	w.windows = append(w.windows, windowLog{time.Minute, windowBody(stamp + "awake\n")}, windowLog{time.Minute, windowBody("")})
 	var out, stderr bytes.Buffer
@@ -449,16 +468,9 @@ func TestHourFollowingOneActivePieceStaysBelowThousandRequests(t *testing.T) {
 	w.exit = 7
 	var want strings.Builder
 	for i := range 74 {
-		duration := time.Minute
-		switch {
-		case i < 6:
-			duration = 10 * time.Second
-		case i < 24:
-			duration = 30 * time.Second
-		}
 		line := fmt.Sprintf("window %d\n", i+1)
 		want.WriteString(line)
-		w.windows = append(w.windows, windowLog{duration, windowBody(stamp + line)})
+		w.windows = append(w.windows, windowLog{windowDuration(i), windowAt(i, stamp+line)})
 	}
 	requests := 0
 	retried := make(map[string]bool)
