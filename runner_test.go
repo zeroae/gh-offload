@@ -169,6 +169,7 @@ func TestPieceTimeoutStillReturns124WithoutALog(t *testing.T) {
 func TestCancelledJobWithoutMatchingTimeLimitHasNoResult(t *testing.T) {
 	// This command followed the run to completion without receiving Ctrl-C.
 	for _, tc := range []struct{ name, annotations string }{
+		{"plain cancellation", `[{"annotation_level":"failure","message":"The operation was canceled."}]`},
 		{"cancel warning", `[{"annotation_level":"warning","message":"The run was canceled by example."}]`},
 		{"warning", `[{"annotation_level":"warning","message":"The job has exceeded the maximum execution time of 1m0s"}]`},
 		{"different limit", `[{"annotation_level":"failure","message":"The job has exceeded the maximum execution time of 10m0s"}]`},
@@ -195,14 +196,16 @@ func TestRunnerHelp(t *testing.T) {
 }
 
 func TestRemoteCancellationKeepsPartialOutput(t *testing.T) {
-	got := runCancelledJob(t, 1, `[
-		{"annotation_level":"failure","message":"The run was canceled by example."},
-		{"annotation_level":"failure","message":"The operation was canceled."}]`, 200)
-	if got.code != 130 || got.out != "working\n" {
-		t.Fatalf("got %+v", got)
+	for _, user := range []string{"@example", "example"} {
+		got := runCancelledJob(t, 1, `[
+			{"annotation_level":"failure","message":"The run was canceled by `+user+`."},
+			{"annotation_level":"failure","message":"The operation was canceled."}]`, 200)
+		if got.code != 130 || got.out != "working\n" {
+			t.Errorf("got %+v", got)
+		}
+		contains(t, got.err, "cancelled", "130")
+		excludes(t, got.err, "timed out", "no result", "exit 130")
 	}
-	contains(t, got.err, "cancelled", "130")
-	excludes(t, got.err, "timed out", "no result", "exit 130")
 }
 
 func TestCheckoutTimeoutIsUnstarted(t *testing.T) {

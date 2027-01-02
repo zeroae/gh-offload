@@ -155,7 +155,7 @@ func (f *follower) follow(sha string) (int, error) {
 var errTimedOut = errors.New("timed out")
 
 var errRemoteCancel = errors.New("cancelled on GitHub")
-var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by [a-zA-Z0-9-]+\.?$`)
+var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by @?[a-zA-Z0-9-]+\.?$`)
 
 func (f *follower) result(p job) (int, error) {
 	var command jobStep
