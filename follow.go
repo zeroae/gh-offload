@@ -12,6 +12,7 @@ import (
 
 type follower struct {
 	api            *github
+	runID          int64
 	clock          clock
 	started        time.Time
 	stdout, stderr io.Writer
@@ -28,10 +29,14 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 		for _, r := range runs {
 			path, _, _ := strings.Cut(r.Path, "@")
 			if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
+				f.runID = r.ID
+				fmt.Fprintln(f.stderr, " ", r.HTMLURL)
 				return r, nil
 			}
 		}
-		f.clock.Sleep(time.Second)
+		if err := f.clock.Wait(f.api.ctx, time.Second); err != nil {
+			return workflowRun{}, err
+		}
 	}
 }
 
@@ -40,7 +45,6 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 	if err != nil {
 		return 125, err
 	}
-	fmt.Fprintln(f.stderr, " ", run.HTMLURL)
 	started := false
 	for {
 		done := run.Status == "completed"
@@ -65,7 +69,9 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 				return f.result(pieces[0])
 			}
 		}
-		f.clock.Sleep(3 * time.Second)
+		if err := f.clock.Wait(f.api.ctx, 3*time.Second); err != nil {
+			return 125, err
+		}
 		if err := f.api.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
 			return 125, err
 		}

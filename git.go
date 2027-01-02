@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,11 @@ import (
 	"os/exec"
 	"runtime/debug"
 	"strings"
+	"syscall"
 )
 
 type gitRepo struct {
+	ctx   context.Context
 	dir   string
 	index string
 }
@@ -25,7 +28,14 @@ func (g gitRepo) command(args ...string) *exec.Cmd {
 		// Check attributes and pointer blobs ourselves, without running LFS.
 		"-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false",
 	}
-	cmd := exec.Command("git", append(settings, args...)...)
+	cmd := exec.CommandContext(g.ctx, "git", append(settings, args...)...)
+	if args[0] == "push" {
+		// Start still checks the interrupt context. Once the push starts,
+		// let Git report whether it landed, even on a terminal-wide Ctrl-C.
+		// Killing Git could hide a branch the server has already accepted.
+		cmd.Cancel = nil
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	cmd.Dir = g.dir
 	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	if g.index != "" {

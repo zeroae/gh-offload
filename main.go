@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,13 +16,21 @@ import (
 
 type clock interface {
 	Now() time.Time
-	Sleep(time.Duration)
+	Wait(context.Context, time.Duration) error
 }
 
 type realClock struct{}
 
-func (realClock) Now() time.Time        { return time.Now() }
-func (realClock) Sleep(d time.Duration) { time.Sleep(d) }
+func (realClock) Now() time.Time { return time.Now() }
+
+func (realClock) Wait(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
 
 func main() {
 	dir, err := os.Getwd()
@@ -36,14 +46,19 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 		fmt.Fprint(stdout, help)
 		return 0
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	started := clock.Now()
-	g := gitRepo{dir: dir}
+	g := gitRepo{dir: dir, ctx: ctx}
 	o, problems := parse(args)
 	api, err := destination(g, transport)
 	if err != nil {
 		problems = append(problems, err.Error())
 	}
 	snap, issues, err := g.snapshot(o)
+	if ctx.Err() != nil {
+		return cancelledBeforePush(stderr)
+	}
 	if len(snap.omitted) > 0 {
 		fmt.Fprintln(stderr, "offload: left out", strings.Join(snap.omitted, ", "))
 	}
@@ -61,6 +76,9 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	id := fmt.Sprintf("%x", nonce)
 	sha, err := g.send(snap, api.pushURL, id, o.command)
 	if err != nil {
+		if ctx.Err() != nil {
+			return cancelledBeforePush(stderr)
+		}
 		fmt.Fprintf(stderr, "offload %s: no result, cannot send Snapshot: %v\n", id, err)
 		return 125
 	}
@@ -72,16 +90,26 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	}
 	f := follower{api: api, clock: clock, started: started, stdout: stdout, stderr: stderr}
 	code, err := f.follow(sha, func() {
+		// The run has ended even if Ctrl-C interrupted the log download.
+		g.ctx = context.WithoutCancel(ctx)
 		if err := g.push(api.pushURL, id, "", sha); err != nil {
 			fmt.Fprintf(stderr, "  could not delete offload/%s: %v\n", id, err)
 		}
 	})
+	if ctx.Err() != nil {
+		return f.cancel(id, sha)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "offload %s: no result, %v\n", id, err)
 		return 125
 	}
 	fmt.Fprintf(stderr, "offload %s: exit %d after %s\n", id, code, clock.Now().Sub(started).Round(time.Second))
 	return code
+}
+
+func cancelledBeforePush(stderr io.Writer) int {
+	fmt.Fprintln(stderr, "offload: cancelled, nothing was sent")
+	return 130
 }
 
 type options struct {
@@ -159,6 +187,16 @@ The command pushes a temporary offload/<id> branch. Other workflows that
 match the push can also run. Following to completion deletes the branch.
 After the run, stdout carries the command's combined output and stderr
 carries status messages and the run address.
+
+Ctrl-C stops the extension with 130. Press it before the push and nothing
+is sent. After the push, the extension asks GitHub to cancel this Offload.
+It reports whether GitHub accepted the cancellation request and exits
+without waiting for the machine to stop.
+If the command itself exits 130, the last line says "exit 130".
+
+Ctrl-C also reaches gh. Since gh may exit first, your shell may see gh's
+exit code or show the prompt before the extension prints its last line.
+Closing the terminal or hitting a local time limit leaves the Offload running.
 
 Returns the command's exit code, including 0 on success. A refusal, failed
 checkout or other case with no result returns 125. If the command itself

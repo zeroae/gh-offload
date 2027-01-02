@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ func (ghTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type github struct {
+	ctx     context.Context
 	client  *http.Client
 	repo    string
 	pushURL string
@@ -55,7 +57,7 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 		}
 		url = pushURL
 	}
-	api := &github{repo: match[1], pushURL: url, client: &http.Client{
+	api := &github{ctx: g.ctx, repo: match[1], pushURL: url, client: &http.Client{
 		Transport: transport, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -64,7 +66,7 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 		Private    bool
 		Visibility string
 	}
-	res, err := api.client.Get("https://api.github.com/repos/" + api.repo)
+	res, err := getURL(api.ctx, api.client, "https://api.github.com/repos/"+api.repo)
 	if err != nil {
 		return nil, fmt.Errorf("cannot verify origin. Check the network and gh auth status.")
 	}
@@ -104,8 +106,19 @@ func (api *github) url(path string) string {
 	return "https://api.github.com/repos/" + api.repo + "/" + path
 }
 
+func getURL(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
 func (api *github) get(path string, target any) error {
-	res, err := api.client.Get(api.url(path))
+	res, err := getURL(api.ctx, api.client, api.url(path))
 	if err != nil {
 		return fmt.Errorf("cannot read %s: %w", path, err)
 	}
@@ -143,7 +156,7 @@ func (api *github) stepLog(jobID int64, number int, clock clock) (io.ReadCloser,
 	path := fmt.Sprintf("actions/jobs/%d/steps/%d/logs", jobID, number)
 	// Storage can still return 404 for a few seconds after the run ends.
 	for attempt := 1; ; attempt++ {
-		res, err := client.Get(api.url(path))
+		res, err := getURL(api.ctx, &client, api.url(path))
 		if err != nil {
 			return nil, fmt.Errorf("cannot download step log")
 		}
@@ -154,6 +167,8 @@ func (api *github) stepLog(jobID int64, number int, clock clock) (io.ReadCloser,
 		if res.StatusCode != http.StatusNotFound || attempt >= 15 {
 			return nil, fmt.Errorf("cannot read step log: HTTP %d", res.StatusCode)
 		}
-		clock.Sleep(2 * time.Second)
+		if err := clock.Wait(api.ctx, 2*time.Second); err != nil {
+			return nil, err
+		}
 	}
 }

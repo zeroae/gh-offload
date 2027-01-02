@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -78,6 +79,14 @@ type testClock struct{ now time.Time }
 
 func (c *testClock) Now() time.Time        { return c.now }
 func (c *testClock) Sleep(d time.Duration) { c.now = c.now.Add(d) }
+
+func (c *testClock) Wait(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.Sleep(d)
+	return nil
+}
 
 func (r *repo) refused(args ...string) string {
 	r.t.Helper()
