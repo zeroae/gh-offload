@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,9 +32,15 @@ func main() {
 }
 
 func run(args []string, dir string, stdout, stderr io.Writer, transport http.RoundTripper, clock clock) int {
+	if len(args) == 1 && args[0] == "--help" {
+		fmt.Fprint(stdout, help)
+		return 0
+	}
+	started := clock.Now()
 	g := gitRepo{dir: dir}
 	o, problems := parse(args)
-	if _, err := destination(g, transport); err != nil {
+	api, err := destination(g, transport)
+	if err != nil {
 		problems = append(problems, err.Error())
 	}
 	snap, issues, err := g.snapshot(o)
@@ -46,10 +53,35 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	}
 	if len(problems) > 0 {
 		fmt.Fprintln(stderr, "offload: refused, nothing was sent:", strings.Join(problems, "\n"))
+		fmt.Fprintln(stderr, "offload: no result (125)")
 		return 125
 	}
-	fmt.Fprintln(stderr, "offload: no result, sending is not implemented")
-	return 125
+	var nonce [6]byte
+	rand.Read(nonce[:])
+	id := fmt.Sprintf("%x", nonce)
+	sha, err := g.send(snap, api.pushURL, id, o.command)
+	if err != nil {
+		fmt.Fprintf(stderr, "offload %s: no result, cannot send Snapshot: %v\n", id, err)
+		return 125
+	}
+	fmt.Fprintf(stderr, "offload %s: %s, on fargate-spot (4 vCPUs, %s)\n", id, shellCommand(o.command), architecture())
+	if snap.files == 1 {
+		fmt.Fprintln(stderr, "  sent 1 file, 0 untracked")
+	} else {
+		fmt.Fprintf(stderr, "  sent %d files, %d of them untracked\n", snap.files, snap.untracked)
+	}
+	f := follower{api: api, clock: clock, started: started, stdout: stdout, stderr: stderr}
+	code, err := f.follow(sha, func() {
+		if err := g.push(api.pushURL, id, "", sha); err != nil {
+			fmt.Fprintf(stderr, "  could not delete offload/%s: %v\n", id, err)
+		}
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "offload %s: no result, %v\n", id, err)
+		return 125
+	}
+	fmt.Fprintf(stderr, "offload %s: exit %d after %s\n", id, code, clock.Now().Sub(started).Round(time.Second))
+	return code
 }
 
 type options struct {
@@ -100,3 +132,35 @@ func parse(args []string) (options, []string) {
 	}
 	return o, problems
 }
+
+const help = `gh offload [--allow <path>] [--env NAME=value] -- <command> [args...]
+
+Run a command from this directory on a ZeroAE CI runner. The default is
+Fargate Spot with 4 vCPUs and this machine's architecture. The job limit
+is 110 minutes. Use a private zeroae repository with the runners enabled,
+a GitHub origin, Git push access and an authenticated gh CLI.
+
+  --env NAME=value  Set a variable for the command. Repeat for more variables.
+  --allow <path>    Allow one repository-relative file past the secret and
+                    10 MB checks. Repeat for more files.
+  --help            Print this help.
+
+The Snapshot includes tracked files as they are on disk, conflict markers
+and untracked files. It omits ignored files, nested repositories, nested
+worktrees and edits hidden by skip-worktree or assume-unchanged. Unpushed
+history stays local. The command leaves your branch, index and files alone.
+
+New or changed files over 10 MB or with likely secrets stop the push.
+A betterleaks:allow comment exempts its line. Git LFS files always stop it.
+Arguments and environment values go into .github/workflows/gh-offload.yml.
+Use --allow on that path only for a false alarm. Never send credentials.
+
+The command pushes a temporary offload/<id> branch. Other workflows that
+match the push can also run. Following to completion deletes the branch.
+After the run, stdout carries the command's combined output and stderr
+carries status messages and the run address.
+
+Returns the command's exit code, including 0 on success. A refusal, failed
+checkout or other case with no result returns 125. If the command itself
+exits 125, the last line on stderr says "exit 125" instead of "no result".
+`

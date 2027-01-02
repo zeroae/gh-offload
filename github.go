@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os/exec"
 	"regexp"
@@ -14,6 +15,9 @@ import (
 type ghTransport struct{}
 
 func (ghTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" || r.URL.Host != "api.github.com" {
+		return http.DefaultTransport.RoundTrip(r)
+	}
 	cmd := exec.CommandContext(r.Context(), "gh", "auth", "token", "--hostname", "github.com")
 	cmd.Env = append(cmd.Environ(), "GH_PROMPT_DISABLED=1")
 	token, err := cmd.Output()
@@ -75,4 +79,81 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 		return nil, fmt.Errorf("origin is public. %s", remedy)
 	}
 	return api, nil
+}
+
+type workflowRun struct {
+	ID                  int64
+	HeadSHA             string `json:"head_sha"`
+	Event, Path, Status string
+	HTMLURL             string `json:"html_url"`
+}
+
+type job struct {
+	ID                 int64
+	Status, Conclusion string
+	StartedAt          time.Time `json:"started_at"`
+	Steps              []jobStep
+}
+
+type jobStep struct {
+	Name, Conclusion string
+	Number           int
+}
+
+func (api *github) url(path string) string {
+	return "https://api.github.com/repos/" + api.repo + "/" + path
+}
+
+func (api *github) get(path string, target any) error {
+	res, err := api.client.Get(api.url(path))
+	if err != nil {
+		return fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("cannot read %s: HTTP %d", path, res.StatusCode)
+	}
+	return json.NewDecoder(res.Body).Decode(target)
+}
+
+func (api *github) runs() ([]workflowRun, error) {
+	var page struct {
+		Runs []workflowRun `json:"workflow_runs"`
+	}
+	err := api.get("actions/runs", &page)
+	return page.Runs, err
+}
+
+func (api *github) jobs(id int64) ([]job, error) {
+	var page struct{ Jobs []job }
+	err := api.get(fmt.Sprintf("actions/runs/%d/jobs", id), &page)
+	return page.Jobs, err
+}
+
+// Only log downloads redirect, to a signed storage URL. Keep it out of
+// diagnostics and leave the redirect policy for repository checks intact.
+func (api *github) stepLog(jobID int64, number int, clock clock) (io.ReadCloser, error) {
+	client := *api.client
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || req.URL.Scheme != "https" || req.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	path := fmt.Sprintf("actions/jobs/%d/steps/%d/logs", jobID, number)
+	// Storage can still return 404 for a few seconds after the run ends.
+	for attempt := 1; ; attempt++ {
+		res, err := client.Get(api.url(path))
+		if err != nil {
+			return nil, fmt.Errorf("cannot download step log")
+		}
+		if res.StatusCode == http.StatusOK {
+			return res.Body, nil
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNotFound || attempt >= 15 {
+			return nil, fmt.Errorf("cannot read step log: HTTP %d", res.StatusCode)
+		}
+		clock.Sleep(2 * time.Second)
+	}
 }

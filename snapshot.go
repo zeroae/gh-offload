@@ -10,8 +10,9 @@ import (
 )
 
 type snapshot struct {
-	tree, parent string
-	omitted      []string
+	tree, parent     string
+	omitted          []string
+	files, untracked int
 }
 
 // Stage the working tree in a private copy. Only Git objects go into the
@@ -48,7 +49,8 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 		return snapshot{}, limits, err
 	}
 
-	omitted, err := g.stage()
+	untracked := map[string]bool{}
+	omitted, err := g.stage(untracked)
 	if err != nil {
 		return snapshot{}, limits, err
 	}
@@ -68,11 +70,11 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 		return snapshot{}, limits, err
 	}
 	s := snapshot{tree: tree, parent: parent, omitted: omitted}
-	problems, err := s.check(g, o)
+	problems, err := s.check(g, o, untracked)
 	return s, append(limits, problems...), err
 }
 
-func (g gitRepo) stage() ([]string, error) {
+func (g gitRepo) stage(untracked map[string]bool) ([]string, error) {
 	// Without --directory, Git lists an untracked repository or worktree
 	// with a trailing slash even when it has no commit to stage.
 	others, err := g.git("ls-files", "--others", "--exclude-standard", "-z")
@@ -83,6 +85,8 @@ func (g gitRepo) stage() ([]string, error) {
 	for name := range strings.SplitSeq(others, "\x00") {
 		if path, ok := strings.CutSuffix(name, "/"); ok {
 			nested[path] = true
+		} else if name != "" && name != workflowPath {
+			untracked[name] = true
 		}
 	}
 	// A previously staged repository is a gitlink. A directory may

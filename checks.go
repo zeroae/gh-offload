@@ -30,7 +30,7 @@ var scanner = sync.OnceValues(func() (*detect.Detector, error) {
 
 var allowLine = regexp.MustCompile(`\bbetterleaks:allow\b`)
 
-func (s snapshot) check(g gitRepo, o options) ([]string, error) {
+func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]string, error) {
 	d, err := scanner()
 	if err != nil {
 		return nil, err
@@ -65,8 +65,12 @@ func (s snapshot) check(g gitRepo, o options) ([]string, error) {
 			return nil, err
 		}
 		files = append(files, blob{path, fields[2], size})
+		if untracked[path] {
+			s.untracked++
+		}
 		names.WriteString(path + "\x00")
 	}
+	s.files = len(files)
 	lfs, err := g.lfsPaths(names.String())
 	if err != nil {
 		return nil, err

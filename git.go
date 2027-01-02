@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 )
 
@@ -103,4 +106,36 @@ func (g gitRepo) readBlobs(files []blob, visit func(blob, string)) error {
 		visit(f, string(data[:f.size]))
 	}
 	return cmd.Wait()
+}
+
+// Keep the command readable from a run even after branch deletion, without
+// putting a GitHub skip directive such as [skip ci] in the commit message.
+func (g gitRepo) send(s snapshot, url, id string, command []string) (string, error) {
+	version := "(devel)"
+	if build, ok := debug.ReadBuildInfo(); ok && build.Main.Version != "" {
+		version = build.Main.Version
+	}
+	argv, err := json.Marshal(command)
+	if err != nil {
+		return "", err
+	}
+	message := fmt.Sprintf("offload %s\n\ngh-offload %s\nargv %s\n", id, version, base64.StdEncoding.EncodeToString(argv))
+	args := []string{"commit-tree", s.tree}
+	if s.parent != "" {
+		args = append(args, "-p", s.parent)
+	}
+	sha, err := g.input(message, args...)
+	if err != nil {
+		return "", err
+	}
+	return sha, g.push(url, id, sha, "")
+}
+
+// Push by URL so Git won't create a local remote-tracking ref. An empty
+// expected object means the branch must not already exist.
+func (g gitRepo) push(url, id, sha, expected string) error {
+	ref := "refs/heads/offload/" + id
+	_, err := g.git("push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
+		"--force-with-lease="+ref+":"+expected, url, sha+":"+ref)
+	return err
 }

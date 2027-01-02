@@ -19,11 +19,22 @@ type step struct {
 	Env  map[string]string `json:"env,omitempty"`
 }
 
-func (o options) workflow(dir string) ([]byte, []string, error) {
-	words := make([]string, len(o.command))
-	for i, arg := range o.command {
+func shellCommand(command []string) string {
+	words := make([]string, len(command))
+	for i, arg := range command {
 		words[i] = quote(arg)
 	}
+	return strings.Join(words, " ")
+}
+
+func architecture() string {
+	if runtime.GOARCH == "amd64" {
+		return "x64"
+	}
+	return runtime.GOARCH
+}
+
+func (o options) workflow(dir string) ([]byte, []string, error) {
 	env := map[string]string{}
 	for _, assignment := range o.env {
 		name, value, _ := strings.Cut(assignment, "=")
@@ -31,14 +42,10 @@ func (o options) workflow(dir string) ([]byte, []string, error) {
 	}
 	steps := []step{
 		{Uses: "actions/checkout@v4", With: map[string]any{"persist-credentials": false}},
-		{Name: "offload", Run: literal(strings.Join(words, " ")), Dir: literal(dir), Env: env},
-	}
-	arch := runtime.GOARCH
-	if arch == "amd64" {
-		arch = "x64"
+		{Name: "offload", Run: literal(shellCommand(o.command)), Dir: literal(dir), Env: env},
 	}
 	job := map[string]any{
-		"runs-on": []string{"self-hosted", "ci-fargate-spot", "ci-cpu-4", arch,
+		"runs-on": []string{"self-hosted", "ci-fargate-spot", "ci-cpu-4", architecture(),
 			"ci-job-${{ github.run_id }}-${{ github.run_attempt }}-piece-${{ strategy.job-index }}"},
 		"timeout-minutes": 110,
 		"strategy":        map[string]any{"fail-fast": false, "matrix": map[string]any{"piece": []int{1}}},
