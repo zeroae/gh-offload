@@ -41,11 +41,11 @@ A **Piece** whose command ended by itself with an exit code other than 0, or rea
 _Avoid_: broken, errored
 
 **Lost piece**:
-A **Piece** whose machine was taken away before it passed, or never came. It says nothing about the code under test, whatever exit code it left.
+A **Piece** whose machine was taken away before it passed, or that AWS had no machine for. It says nothing about the code under test, whatever exit code it left.
 _Avoid_: failed, crashed, interrupted
 
 **Unstarted piece**:
-A **Piece** whose command never began although its machine was fine, because its **Setup** or a service failed.
+A **Piece** whose command never began although its machine was fine, because its checkout, its **Setup** or a service failed.
 _Avoid_: lost, skipped, failed
 
 **Try**:

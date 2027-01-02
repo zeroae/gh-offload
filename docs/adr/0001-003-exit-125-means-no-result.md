@@ -9,7 +9,7 @@ Scripts and agents must tell "the tests failed" from "the offload didn't work", 
 | 0 | every piece passed |
 | the command's own code | a piece failed; with several, the first failed one in list order |
 | the shared build's own code | the shared build failed, so no piece ran |
-| 124 | a piece reached its time limit; it counts as failed |
+| 124 | a piece or the shared build reached its time limit; it counts as failed |
 | 125 | no result: refused, never started, or a piece was lost for good or its command never began |
 | 130 | cancelled |
 

@@ -17,5 +17,5 @@ GitHub can also show a lost piece as cancelled, with "The operation was canceled
 
 - A real failure in the last two minutes of a machine is run once more, and then fails again.
 - The warning alone starts nothing. The next try starts when the piece has ended without passing, or 3 minutes after the warning.
-- A job can stay "in progress" after its machine is gone. It doesn't hold up the offload's result. The command force-cancels that GitHub run once nothing else in it is running, since a force-cancel ends the healthy jobs too.
+- A job can stay "in progress" after its machine is gone. It doesn't hold up the offload's result. The command force-cancels that GitHub run once nothing else in it is running, since a force-cancel ends the healthy jobs too. With a limit on pieces (ADR-0001-007), pieces can wait behind the stuck one for ever. When only such pieces are left in the run, the command force-cancels it too, and starts them again without using up one of their tries.
 - The command depends on the name and the titles of the runners' check run. The check run carries the job's name and no id, so each piece's job name must be unique in its run. A new try is on a new commit, so an old warning can't be taken for a new one.
