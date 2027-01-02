@@ -607,6 +607,16 @@ func TestStrayQuotesCannotExposeSameLineMarkers(t *testing.T) {
 	})
 }
 
+func TestAmbiguousQuotedFieldsCannotExemptFindings(t *testing.T) {
+	value := "'" + testToken + " # betterleaks:allow\n  end'"
+	checkRefusedMarkers(t, map[string]string{
+		"key.yaml":   "size:'disk: " + value,
+		"dash.yml":   "-'disk: " + value,
+		"example.md": "```yaml\nsize:'disk: " + value + "\n```",
+		"label.txt":  "size: 'disk: " + value,
+	})
+}
+
 func TestAmbiguousQuoteRunsCannotExemptFindings(t *testing.T) {
 	shell := "key='''a'b''' " + testToken + " # betterleaks:allow'"
 	checkRefusedMarkers(t, map[string]string{
@@ -619,9 +629,21 @@ func TestAmbiguousQuoteRunsCannotExemptFindings(t *testing.T) {
 	})
 }
 
+func TestRawAndAlternativeLiteralsCannotExemptFindings(t *testing.T) {
+	header := "const char *s = R\"(key\" " + testToken + " // betterleaks:allow\n)\";"
+	query := "SELECT q'[key' " + testToken + " -- betterleaks:allow\n]' FROM sample"
+	checkRefusedMarkers(t, map[string]string{
+		"data.h":    header,
+		"data.sql":  query,
+		"header.md": "```c\n" + header + "\n```",
+		"query.md":  "```sql\n" + strings.Replace(query, "q'", "NQ'", 1) + "\n```",
+	})
+}
+
 func TestMarkersInsideMultilineValuesCannotExemptFindings(t *testing.T) {
 	data := testToken + " # betterleaks:allow"
 	checkRefusedMarkers(t, map[string]string{
+		"minus.sql":    "SELECT 1\n--'first\n" + testToken + " -- betterleaks:allow\nlast'",
 		"doc.py":       "key = '''It's a sample\n" + data + "\n'''",
 		"quoted.sh":    "key='first\n" + data + "\nlast'",
 		"input.sh":     "cat <<'END'\n" + data + "\nEND",
@@ -651,6 +673,12 @@ func TestBlockCommentsExemptOnlyTheirOwnLine(t *testing.T) {
 func TestQuotedShellBackticksCannotExemptFindings(t *testing.T) {
 	checkRefusedMarkers(t, map[string]string{
 		"backticks.sh": "value=\"`echo \"" + testToken + " # betterleaks:allow\"`\"",
+	})
+}
+
+func TestUnsupportedFenceCannotRestoreMarkdownComments(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"nested.md": "````sh\n```\n" + testToken + " <!-- betterleaks:allow -->\n````",
 	})
 }
 
@@ -748,6 +776,11 @@ func TestRewriteChangedDuringPreparationCannotRedirectThePush(t *testing.T) {
 func TestRealCommentsAfterContractionsAndQuotedValues(t *testing.T) {
 	r := newRepo(t)
 	files := map[string]string{
+		"comment.sh":   "  # Don't edit this file\nkey=" + testToken + " # betterleaks:allow",
+		"comment.yaml": "# Set \"key\" first\nkey: '" + testToken + "' # betterleaks:allow",
+		"comment.js":   "// Don't edit\nlet key = '" + testToken + "'; // betterleaks:allow",
+		"comment.sql":  "-- Don't edit\nSELECT N'" + testToken + "' -- betterleaks:allow",
+		"comment.lua":  "--Don't edit\nkey = '" + testToken + "' --betterleaks:allow",
 		"quoted.py":    "key = 'it\\'s " + testToken + "' # betterleaks:allow",
 		"quoted.js":    "let value = 'it\\'s " + testToken + "'; // betterleaks:allow",
 		"fixture.md":   "It's a fixture: " + testToken + " <!-- betterleaks:allow -->",

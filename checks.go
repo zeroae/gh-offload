@@ -65,6 +65,7 @@ type commentSyntax struct {
 	space, prose    bool
 	escapes         bool
 	stop            string // possible starts of unsupported literals
+	raw             string // raw or alternative quote opener
 	nested          string // interpolation inside a quoted value
 }
 
@@ -80,12 +81,14 @@ func commentsFor(ext string) commentSyntax {
 		return commentSyntax{line: "#", alternate: ";", space: true, stop: "`"}
 	case ".js", ".ts", ".javascript":
 		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/", stop: "/<"}
-	case ".c", ".h", ".java":
+	case ".c", ".h":
+		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/", raw: `R"`}
+	case ".java":
 		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/"}
 	case ".css":
 		return commentSyntax{open: "/*", close: "*/"}
 	case ".sql":
-		return commentSyntax{line: "--", open: "/*", close: "*/", stop: "$["}
+		return commentSyntax{line: "--", open: "/*", close: "*/", stop: "$[", raw: "q'"}
 	case ".lua":
 		return commentSyntax{line: "--", escapes: true, stop: "["}
 	case ".md", ".markdown", ".html":
@@ -102,6 +105,19 @@ func (s commentSyntax) startsLineComment(text string, i int) bool {
 	}
 	return (s.line != "" && strings.HasPrefix(text[i:], s.line)) ||
 		(s.alternate != "" && strings.HasPrefix(text[i:], s.alternate))
+}
+
+// In prose and YAML, punctuation in a plain label can look like a quote.
+// Accept a quoted value only as a complete field, optionally with a comment.
+var fieldPrefix = regexp.MustCompile(`^[ \t]*(?:(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*:|-)[ \t]+)?$`)
+
+func (s commentSyntax) endsField(after string) bool {
+	after = strings.TrimSuffix(after, "\r")
+	rest := strings.TrimLeft(after, " \t")
+	if rest == "" || rest == after {
+		return rest == ""
+	}
+	return s.startsLineComment(rest, 0) || s.open != "" && strings.HasPrefix(rest, s.open)
 }
 
 var contraction = regexp.MustCompile(`(?i)(?:^|[ \t])[a-z]+'(?:s|t|re|m|d|ve|ll)\b`)
@@ -133,6 +149,9 @@ func allowLines(path, body string) map[int]bool {
 	line := 0
 	for text := range strings.SplitSeq(body, "\n") {
 		line++
+		if syntax == (commentSyntax{}) {
+			return allowed // An unsupported fence may contain literal backticks.
+		}
 		if ext == ".md" || ext == ".markdown" {
 			// Use the example's syntax inside a labeled Markdown fence.
 			trimmed := strings.TrimLeft(text, " ")
@@ -152,9 +171,6 @@ func allowLines(path, body string) map[int]bool {
 				continue
 			}
 		}
-		if syntax == (commentSyntax{}) {
-			return allowed
-		}
 		var quote byte
 		for i := 0; i < len(text); i++ {
 			c, rest := text[i], text[i:]
@@ -170,15 +186,27 @@ func allowLines(path, body string) map[int]bool {
 					return allowed
 				}
 				if c == quote {
+					if syntax.prose && !syntax.endsField(text[i+1:]) {
+						return allowed
+					}
 					quote = 0
 				}
 				continue
 			}
-			if syntax.line == "--" && strings.HasPrefix(rest, "--[") {
-				return allowed // Lua long comment
+			if syntax.line == "--" && strings.HasPrefix(rest, "--") && len(rest) > 2 {
+				if rest[2] == '[' || syntax == commentsFor(".sql") && !strings.ContainsRune(" \t\r", rune(rest[2])) {
+					return allowed // Could be a Lua long comment or SQL subtraction.
+				}
 			}
 			block := syntax.open != "" && strings.HasPrefix(rest, syntax.open)
 			if block || syntax.startsLineComment(text, i) {
+				// Quotes in a standalone line comment cannot open a value.
+				if !block && strings.Trim(text[:i], " \t") == "" && !marker.MatchString(rest) {
+					if strings.HasSuffix(strings.TrimRight(rest, " \t\r"), "\\") {
+						return allowed // Possible line continuation.
+					}
+					break
+				}
 				// Only accept trailing comments. A quote in the apparent
 				// comment could be the end of the value containing it.
 				if strings.ContainsAny(rest, "'\"`") {
@@ -197,6 +225,9 @@ func allowLines(path, body string) map[int]bool {
 				}
 				break
 			}
+			if n := len(syntax.raw); n > 0 && len(rest) >= n && strings.EqualFold(rest[:n], syntax.raw) {
+				return allowed
+			}
 			if strings.ContainsRune(syntax.stop, rune(c)) {
 				return allowed
 			}
@@ -204,13 +235,8 @@ func allowLines(path, body string) map[int]bool {
 				continue
 			}
 			if c == '\'' || c == '"' || c == '`' {
-				if syntax.prose {
-					// In prose, a quote may be punctuation. Only recognize
-					// a quoted field at the start of a line or after a label.
-					prefix := strings.TrimSpace(text[:i])
-					if prefix != "" && !strings.HasSuffix(prefix, ":") && prefix != "-" {
-						return allowed
-					}
+				if syntax.prose && !fieldPrefix.MatchString(text[:i]) {
+					return allowed
 				}
 				// Repeated quotes can escape, concatenate or open a literal.
 				if strings.HasPrefix(rest, "``") || len(rest) >= 3 && rest[1] == c && rest[2] == c {

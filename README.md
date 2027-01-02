@@ -57,16 +57,19 @@ formats, use a simple trailing comment without quotes.
 - Use `#` in shell scripts, Python and YAML, `#` or `;` in INI, and
   `#` or `//` in plain text (`.txt`). Separate the comment with whitespace.
 - Use `//` in C, Java, JavaScript and TypeScript, and `--` in SQL and Lua.
+  In SQL, leave a space after `--`.
   A single-line `/* … */` also works in those languages except Lua, and in CSS.
-- Use `<!-- … -->` in HTML and Markdown. Simple Markdown fences with three
-  backticks and a language label use that language's comment syntax.
+- Use `<!-- … -->` in HTML and Markdown. HTML tags can stop recognition.
+  Markdown fences with three backticks support a limited set of labels,
+  including `sh`, `python` and `yaml`. The Go scanner applies only to `.go` files.
 
 A marker inside a quoted value gives no exception. Ambiguous syntax can
 stop line exceptions for the rest of the file. Examples include multiline
-or repeated quotes, quotes in prose outside a labeled value, shell here
-documents and substitutions, braces in Python strings, JavaScript division
-and multiline block comments. JSON, JSONL, NDJSON, the generated workflow
-and unsupported formats such as TOML, Ruby and Rust have no line exceptions.
+or repeated quotes, ambiguous quoted fields in prose or YAML, shell here
+documents and substitutions, braces in Python strings, division or `<` in
+JavaScript and TypeScript, and multiline block comments. JSON, JSONL,
+NDJSON, the generated workflow and unsupported formats such as TOML,
+Ruby and Rust have no line exceptions.
 Use `--allow <path>` only after checking the whole file.
 
 ## Choose a runner and time limit
