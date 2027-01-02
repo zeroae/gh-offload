@@ -26,6 +26,15 @@ func signalCommand(t *testing.T, r *repo, scenario string) result {
 	cmd.Env = append(cmd.Environ(), "OFFLOAD_TEST_SIGNAL="+scenario, "OFFLOAD_TEST_REMOTE="+r.bare)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if scenario == "closed pipe" {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader.Close()
+		defer writer.Close()
+		cmd.Stdout = writer
+	}
 	if err := cmd.Run(); cmd.ProcessState == nil || ctx.Err() != nil {
 		t.Fatalf("running extension: %v, stderr %q", err, stderr.String())
 	}
@@ -43,11 +52,16 @@ func TestSignalCommand(t *testing.T) {
 	at := base
 	sig := syscall.SIGINT
 	switch scenario {
+	case "closed pipe":
+		at = ""
 	case "before push":
-	case "after receive":
+	case "after receive", "cleanup":
 		// The remote already has the branch but the local Git process
 		// hasn't yet returned. Ctrl-C goes to the whole foreground group.
 		hook := fmt.Sprintf("#!/bin/sh\nkill -INT -%d\n", os.Getpid())
+		if scenario == "cleanup" {
+			hook = fmt.Sprintf("#!/bin/sh\nread before after ref\ncase $after in 0000000000000000000000000000000000000000) kill -INT -%d ;; esac\n", os.Getpid())
+		}
 		if err := os.WriteFile(filepath.Join(r.bare, "hooks/post-receive"), []byte(hook), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +117,7 @@ func TestSignalCommand(t *testing.T) {
 				t.Fatal("expected a fresh cancel request for the matching run")
 			}
 			cancelled = true
-			if scenario == "known run" || scenario == "log download" {
+			if scenario == "known run" {
 				return response(409, `{"message":"Cannot cancel a workflow run that is completed."}`), nil
 			}
 			return response(202, ""), nil
@@ -117,6 +131,10 @@ func TestSignalCommand(t *testing.T) {
 	if scenario == "missing run" {
 		if cancelled || a.clock.Now().Sub(a.start) != 2*time.Minute {
 			t.Fatal("expected discovery to end at two minutes without sending a cancellation request")
+		}
+	} else if scenario == "log download" || scenario == "cleanup" || scenario == "closed pipe" {
+		if cancelled {
+			t.Fatal("sent a cancellation after completion")
 		}
 	} else if scenario != "before push" && !cancelled {
 		t.Fatal("no cancellation request")
@@ -168,7 +186,7 @@ func TestCtrlCAfterPushCancelsOnlyTheMatchingRun(t *testing.T) {
 		{"during discovery", accepted, false},
 		{"queued", accepted, false},
 		{"known run", rejected, false},
-		{"log download", rejected, true},
+		{"log download", "already completed", true},
 	} {
 		t.Run(tc.when, func(t *testing.T) {
 			r := newRepo(t)
@@ -223,4 +241,24 @@ func TestHelpExplainsInterruptsAndTheGhExitCode(t *testing.T) {
 	text := strings.Join(strings.Fields(got.out), " ")
 	contains(t, text, "Ctrl-C", "before the push", "cancellation request", "exit 130",
 		"terminal", "local time limit", "gh may exit first", "shell", "prompt", "last line")
+}
+
+func TestCtrlCDuringCleanupKeepsTheCompletedResult(t *testing.T) {
+	r := newRepo(t)
+	got := signalCommand(t, r, "cleanup")
+	if got.code != 0 || got.out != "hello\n" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("got %+v", got)
+	}
+	excludes(t, got.err, "cancel")
+	contains(t, got.err, "exit 0 after")
+}
+
+func TestClosedStdoutStillDeletesCompletedBranch(t *testing.T) {
+	r := newRepo(t)
+	got := signalCommand(t, r, "closed pipe")
+	if got.code != 125 || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "no result", "broken pipe")
+	excludes(t, got.err, "cancel")
 }

@@ -94,15 +94,20 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 		api: api, clock: clock, started: started, pushed: pushed,
 		limit: time.Duration(o.timeout) * time.Minute, stdout: stdout, stderr: stderr,
 	}
-	code, err := f.follow(sha, func() {
+	code, err := f.follow(sha)
+	interrupted := ctx.Err() != nil
+	if interrupted {
+		code = f.cancel(id, sha)
+	}
+	if f.completed {
 		// The run has ended even if Ctrl-C interrupted the log download.
 		g.ctx = context.WithoutCancel(ctx)
 		if err := g.push(api.pushURL, id, "", sha); err != nil {
 			fmt.Fprintf(stderr, "  could not delete offload/%s: %v\n", id, err)
 		}
-	})
-	if ctx.Err() != nil {
-		return f.cancel(id, sha)
+	}
+	if interrupted {
+		return code
 	}
 	if err == errRemoteCancel {
 		fmt.Fprintf(stderr, "offload %s: cancelled on GitHub (130)\n", id)

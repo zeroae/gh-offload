@@ -5,15 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 type follower struct {
 	api             *github
 	runID           int64
+	completed       bool
 	clock           clock
 	started, pushed time.Time
 	limit           time.Duration
@@ -43,6 +47,7 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 				path, _, _ := strings.Cut(r.Path, "@")
 				if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
 					f.runID = r.ID
+					f.completed = r.Status == "completed"
 					fmt.Fprintln(f.stderr, " ", r.HTMLURL)
 					return r, nil
 				}
@@ -66,7 +71,7 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 	return workflowRun{}, fmt.Errorf("no matching run within 2 minutes of the push. Actions may be disabled or GitHub may have reached its workflow run limit")
 }
 
-func (f *follower) follow(sha string, cleanup func()) (int, error) {
+func (f *follower) follow(sha string) (int, error) {
 	run, err := f.findRun(sha)
 	if err != nil {
 		return 125, err
@@ -92,9 +97,7 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 	}
 	for {
 		done := run.Status == "completed"
-		if done {
-			defer cleanup()
-		}
+		f.completed = done
 		if !started || done {
 			pieces, err := poll.jobs(run.ID)
 			if err != nil {
@@ -218,6 +221,10 @@ func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
 		return err
 	}
 	defer log.Close()
+	// Let Write report EPIPE so the completed branch still gets deleted.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	defer signal.Stop(pipe)
 	return printLog(w, log, step.Conclusion != "success")
 }
 
