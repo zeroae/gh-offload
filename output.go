@@ -106,6 +106,10 @@ func (p *replayPrefix) matches(peek func() string, consume func()) bool {
 			sum := maphash.String(digest.Seed(), strings.TrimSuffix(peek(), "\n"))
 			if sum == command.literal || sum == command.rewritten {
 				consume()
+			} else if i == p.literals && peek() == "" {
+				// A missing trailing record could have been literal output,
+				// including during either form of command suspension.
+				return false
 			} else if i == p.literals && len(p.commands) == 0 && strings.HasPrefix(peek(), "##[") {
 				// An unexpected diagnostic after the last displayed
 				// command might be its rewrite, not part of the gap.

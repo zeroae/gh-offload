@@ -457,6 +457,10 @@ func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
 	steps := pushedSteps(t, "true")
 	literals := replayWindows(t, steps, "::stop-commands::syntheticResume\n::debug::literal\n")[0]
 	final := replayWindows(t, steps, fragment)[0]
+	const legacy = "##[stop-commands]***\n"
+	legacyWindow := replayWindows(t, steps, "##[stop-commands]syntheticResume\n::debug::literal\n")[0]
+	const group = "one\n::group::Build\n"
+	const literal = "one\n::unknown::literal\n"
 	for _, tc := range []struct {
 		name, body, conclusion, command, want string
 		warn                                  bool
@@ -469,6 +473,12 @@ func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
 		{"consumed command", windowAt(0, "::set-output name=x::y\nfirst\n"), "success", "first\n", "::set-output name=x::y\nfirst\n", false},
 		{"missing literal", literals, "success", stop, suspended, true},
 		{"matching literal", literals, "success", suspended, suspended, false},
+		{"short legacy suspension", legacyWindow, "success", legacy, legacy + "::debug::literal\n", true},
+		{"complete legacy suspension", legacyWindow, "success", legacy + "::debug::literal\n", legacy + "::debug::literal\n", false},
+		{"short group", windowAt(0, group), "success", "one\n", group, true},
+		{"complete group", windowAt(0, group), "success", "one\n##[group]Build\n", group, false},
+		{"short unknown", windowAt(0, literal), "success", "one\n", literal, true},
+		{"complete unknown", windowAt(0, literal), "success", literal, literal, false},
 		{"framed fragment", final, "cancelled", "first\nsaved\n", fragment, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
