@@ -41,7 +41,10 @@ func TestChooseRunner(t *testing.T) {
 				Jobs map[string]struct {
 					Labels  []string `json:"runs-on"`
 					Timeout int      `json:"timeout-minutes"`
-					Steps   []struct{ Env map[string]string }
+					Steps   []struct {
+						Name string
+						Env  map[string]string
+					}
 				}
 			}
 			body := r.remote("show", a.sha+":.github/workflows/gh-offload.yml")
@@ -57,7 +60,13 @@ func TestChooseRunner(t *testing.T) {
 			if piece.Timeout != tc.timeout {
 				t.Errorf("job limit %d minutes, want %d", piece.Timeout, tc.timeout)
 			}
-			if env := piece.Steps[len(piece.Steps)-1].Env; env["FIRST"] != "with spaces" || env["SECOND"] != "a=b" {
+			var env map[string]string
+			for _, step := range piece.Steps {
+				if step.Name == "offload" {
+					env = step.Env
+				}
+			}
+			if env["FIRST"] != "with spaces" || env["SECOND"] != "a=b" {
 				t.Errorf("command environment %q", env)
 			}
 		})

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ type follower struct {
 	api             *github
 	runID           int64
 	completed       bool
+	lastWindow      int
 	clock           clock
 	started, pushed time.Time
 	limit           time.Duration
@@ -98,48 +100,63 @@ func (f *follower) follow(sha string) (int, error) {
 	for {
 		done := run.Status == "completed"
 		f.completed = done
-		if !started || done {
-			if done {
+		if done {
+			poll.deadline = time.Time{}
+		}
+		// Let a running workflow report the Piece's actual start
+		// before warning, but still warn during a retry wait.
+		poll.waitOnly = run.Status == "in_progress"
+		pieces, err := poll.jobs(run.ID)
+		poll.waitOnly = false
+		if err != nil {
+			return 125, err
+		}
+		for _, p := range pieces {
+			queued = queued || p.Status == "queued"
+			if !started && p.gotMachine() {
+				at := p.StartedAt
+				if at.IsZero() {
+					at = f.clock.Now()
+				}
+				// A slow read can also confirm that the Piece started late.
+				if !warned && !p.StartedAt.Before(warnAt) && !f.clock.Now().Before(warnAt) {
+					poll.onDeadline()
+				}
 				poll.deadline = time.Time{}
-			}
-			// Let a running workflow report the Piece's actual start
-			// before warning, but still warn during a retry wait.
-			poll.waitOnly = run.Status == "in_progress"
-			pieces, err := poll.jobs(run.ID)
-			poll.waitOnly = false
-			if err != nil {
-				return 125, err
-			}
-			for _, p := range pieces {
-				queued = queued || p.Status == "queued"
-				if !started && p.gotMachine() {
-					at := p.StartedAt
-					if at.IsZero() {
-						at = f.clock.Now()
-					}
-					// A slow read can also confirm that the Piece started late.
-					if !warned && !p.StartedAt.Before(warnAt) && !f.clock.Now().Before(warnAt) {
-						poll.onDeadline()
-					}
-					poll.deadline = time.Time{}
-					fmt.Fprintf(f.stderr, "  started after %s\n", max(0, at.Sub(f.started).Round(time.Second)))
-					started = true
-				}
-			}
-			if done {
-				if queued && !started && f.clock.Now().Sub(f.pushed) >= 24*time.Hour {
-					return 125, fmt.Errorf("GitHub dropped the queued job after 24 hours")
-				}
-				if len(pieces) == 0 {
-					return 125, f.api.rejectedWorkflow(run.CheckSuiteID)
-				}
-				if len(pieces) != 1 {
-					return 125, fmt.Errorf("expected one Piece, got %d", len(pieces))
-				}
-				return f.result(pieces[0])
+				fmt.Fprintf(f.stderr, "  started after %s\n", max(0, at.Sub(f.started).Round(time.Second)))
+				started = true
 			}
 		}
+		if len(pieces) == 1 {
+			// While the Piece is running, the jobs response alone tells
+			// us when to fetch logs. Confirm the run ended before cleanup.
+			if !done && pieces[0].Status == "completed" {
+				if err := poll.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
+					return 125, err
+				}
+				done = run.Status == "completed"
+				f.completed = done
+			}
+			if err := f.showWindows(pieces[0]); err != nil {
+				return 125, err
+			}
+		}
+		if done {
+			if queued && !started && f.clock.Now().Sub(f.pushed) >= 24*time.Hour {
+				return 125, fmt.Errorf("GitHub dropped the queued job after 24 hours")
+			}
+			if len(pieces) == 0 {
+				return 125, f.api.rejectedWorkflow(run.CheckSuiteID)
+			}
+			if len(pieces) != 1 {
+				return 125, fmt.Errorf("expected one Piece, got %d", len(pieces))
+			}
+			return f.result(pieces[0])
+		}
 		delay := 15 * time.Second
+		if started {
+			delay = 6 * time.Second
+		}
 		if f.clock.Now().Sub(f.pushed) < time.Minute {
 			delay = 3 * time.Second
 		}
@@ -162,6 +179,9 @@ func (f *follower) follow(sha string) (int, error) {
 		if err := poll.wait(delay); err != nil {
 			return 125, err
 		}
+		if len(pieces) == 1 && (pieces[0].Status == "in_progress" || pieces[0].Status == "completed") {
+			continue
+		}
 		if err := poll.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
 			return 125, err
 		}
@@ -173,6 +193,32 @@ var errTimedOut = errors.New("timed out")
 var errRemoteCancel = errors.New("cancelled on GitHub")
 var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by @?[a-zA-Z0-9-]+\.?$`)
 
+// Window names are command output. Only the step numbers relative to
+// the background command identify the windows, wait and final remainder.
+func (f *follower) showWindows(p job) error {
+	var command int
+	for _, s := range p.Steps {
+		if command == 0 {
+			if s.Name == "offload" {
+				command = s.Number
+			}
+			continue
+		}
+		n := s.Number - command
+		if s.Number <= f.lastWindow || n == windowCount+1 || n > windowCount+2 || s.Conclusion == "skipped" {
+			continue
+		}
+		if s.Status != "completed" {
+			break
+		}
+		if err := f.printStepLog(f.stdout, p.ID, s, true); err != nil {
+			return err
+		}
+		f.lastWindow = s.Number
+	}
+	return nil
+}
+
 func (f *follower) result(p job) (int, error) {
 	var command jobStep
 	for _, s := range p.Steps {
@@ -182,7 +228,7 @@ func (f *follower) result(p job) (int, error) {
 		}
 		if s.Conclusion == "failure" {
 			if s.Name == "submodules" {
-				if err := f.printStepLog(f.stderr, p.ID, s); err != nil {
+				if err := f.printStepLog(f.stderr, p.ID, s, false); err != nil {
 					fmt.Fprintln(f.stderr, "  cannot show Git's error:", err)
 				}
 			}
@@ -190,8 +236,10 @@ func (f *follower) result(p job) (int, error) {
 		}
 	}
 	if command.Conclusion == "success" || command.Conclusion == "failure" {
-		if err := f.printStepLog(f.stdout, p.ID, command); err != nil {
-			return 125, err
+		if f.lastWindow == 0 {
+			if err := f.printStepLog(f.stdout, p.ID, command, false); err != nil {
+				return 125, err
+			}
 		}
 		if command.Conclusion == "success" {
 			return 0, nil
@@ -200,8 +248,8 @@ func (f *follower) result(p job) (int, error) {
 	}
 	// A cancelled step alone identifies neither a timeout nor a person.
 	started := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
-	if started {
-		if err := f.printStepLog(f.stdout, p.ID, command); err != nil {
+	if started && f.lastWindow == 0 {
+		if err := f.printStepLog(f.stdout, p.ID, command, false); err != nil {
 			fmt.Fprintln(f.stderr, " ", err)
 		}
 	}
@@ -236,7 +284,7 @@ func (f *follower) result(p job) (int, error) {
 	return 125, fmt.Errorf("command did not finish")
 }
 
-func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
+func (f *follower) printStepLog(w io.Writer, id int64, step jobStep, window bool) error {
 	log, err := f.api.stepLog(id, step.Number)
 	if err != nil {
 		return err
@@ -246,7 +294,38 @@ func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
 	pipe := make(chan os.Signal, 1)
 	signal.Notify(pipe, syscall.SIGPIPE)
 	defer signal.Stop(pipe)
+	if window {
+		return printWindow(w, log, step.Conclusion != "success")
+	}
 	return printLog(w, log, step.Conclusion != "success")
+}
+
+func printWindow(w io.Writer, log io.Reader, failed bool) error {
+	var body bytes.Buffer
+	if err := printLog(&body, log, failed); err != nil {
+		return err
+	}
+	open, lines, ok := bytes.Cut(body.Bytes(), []byte("\n"))
+	token, stop := bytes.CutPrefix(bytes.TrimSuffix(open, []byte("\r")), []byte("::stop-commands::"))
+	if !ok || !stop || len(token) == 0 {
+		return errors.New("missing output window stop marker")
+	}
+	// The runner can mask both tokens as "***". Only the final line
+	// closes the window, even when the command printed the same text.
+	lines = bytes.TrimSuffix(lines, []byte("\n"))
+	at := bytes.LastIndexByte(lines, '\n') + 1
+	resume := "::" + string(token) + "::"
+	last := strings.TrimSuffix(string(lines[at:]), "\r")
+	lines = lines[:at]
+	switch last {
+	case resume:
+	case resume + "no-newline":
+		lines = bytes.TrimSuffix(lines, []byte("\n"))
+	default:
+		return errors.New("missing output window resume marker")
+	}
+	_, err := w.Write(lines)
+	return err
 }
 
 var exitMessage = regexp.MustCompile(`^Process completed with exit code ([0-9]+)\.$`)

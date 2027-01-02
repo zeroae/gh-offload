@@ -41,10 +41,18 @@ gh offload -- sh -c 'exit 7'
 echo "$?"
 ```
 
-When the run ends, the command's combined output goes to stdout. Progress,
-the GitHub run address and the result go to stderr. The extension returns
-the command's exit code. If there is no result, it returns 125 and explains
-why on the last line.
+While the command runs, its combined output goes to stdout, even when you
+redirect it to a file. Progress, the GitHub run address and the result go
+to stderr. The extension returns the command's exit code. If there is no
+result, it returns 125 and explains why on the last line.
+
+Output arrives in windows of 10 seconds for the first minute, 30 seconds
+for the next nine and 60 seconds after that. The last window ends when
+the command finishes. In a trial with the shorter windows used in the
+first 10 minutes, the median delay was 13 to 14 seconds. Individual lines
+can take longer. Later windows can put a line a little over a minute
+behind. Some commands also buffer output when they have no terminal.
+The command's own step on GitHub keeps the complete log.
 
 Use `gh offload --help` for Snapshot checks and file exceptions. Keep
 secrets out of arguments and `--env` values. Both go into the workflow.

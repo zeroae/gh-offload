@@ -254,8 +254,14 @@ Git's error on stderr and returns 125.
 
 The command pushes a temporary offload/<id> branch. Other workflows that
 match the push can also run. Following to completion deletes the branch.
-After the run, stdout carries the command's combined output and stderr
-carries status messages and the run address.
+Combined output goes to stdout while the command runs, even when redirected.
+Status messages and the run address go to stderr.
+
+Output arrives in windows of 10 seconds for the first minute, 30 seconds
+for the next nine and 60 seconds after that. A trial with the shorter
+windows used in the first 10 minutes saw a median delay of 13 to 14 seconds.
+Individual lines can take longer. Later lines can be a little over a minute
+behind. Some commands buffer output when they have no terminal.
 
 If GitHub refuses the push for missing workflow scope, run
 gh auth refresh -s workflow. If no matching run appears within 2 minutes

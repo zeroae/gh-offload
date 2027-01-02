@@ -1,0 +1,43 @@
+#!/bin/bash
+# Show complete lines as they arrive, keeping the byte offset for the
+# next window. Check for completion before measuring the last write.
+set -e
+d=$RUNNER_TEMP/offload
+until=$((SECONDS + $1))
+from=$(cat "$d/pos")
+token=offload-$RANDOM$RANDOM$RANDOM
+suffix=
+echo "::stop-commands::$token"
+while :; do
+  done=false
+  if [ -e "$d/done" ]; then done=true; fi
+  size=$(wc -c < "$d/log")
+  if [ "$size" -gt "$from" ]; then
+    tail -c +$((from + 1)) "$d/log" | head -c $((size - from)) > "$d/chunk"
+    if [ -n "$(tail -c 1 "$d/chunk")" ]; then
+      if "$done"; then
+        # The resume marker needs its own line. Tell the follower to
+        # remove just the newline added here.
+        suffix=no-newline
+      else
+        partial=$(tail -n 1 "$d/chunk" | wc -c)
+        size=$((size - partial))
+      fi
+    fi
+    if [ "$size" -gt "$from" ]; then
+      head -c $((size - from)) "$d/chunk" > "$d/lines"
+      if [ -n "$suffix" ]; then printf '\n' >> "$d/lines"; fi
+      cat "$d/lines"
+      from=$size
+      echo "$from" > "$d/pos"
+    fi
+  fi
+  if "$done" || [ "$SECONDS" -ge "$until" ]; then break; fi
+  sleep 1
+done
+echo "::$token::$suffix"
+if [ -s "$d/lines" ]; then
+  line=$(tail -n 1 "$d/lines" | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037' | cut -c 1-200)
+  echo "OFFLOAD_LINE=$line" >> "$GITHUB_ENV"
+fi
+if "$done"; then echo 'OFFLOAD_DONE=1' >> "$GITHUB_ENV"; fi

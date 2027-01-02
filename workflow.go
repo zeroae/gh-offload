@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -12,12 +13,16 @@ import (
 const workflowPath = ".github/workflows/gh-offload.yml"
 
 type step struct {
-	Name string            `json:"name,omitempty"`
-	Uses string            `json:"uses,omitempty"`
-	With map[string]any    `json:"with,omitempty"`
-	Run  string            `json:"run,omitempty"`
-	Dir  string            `json:"working-directory,omitempty"`
-	Env  map[string]string `json:"env,omitempty"`
+	ID         string            `json:"id,omitempty"`
+	Background bool              `json:"background,omitempty"`
+	If         string            `json:"if,omitempty"`
+	Wait       string            `json:"wait,omitempty"`
+	Name       string            `json:"name,omitempty"`
+	Uses       string            `json:"uses,omitempty"`
+	With       map[string]any    `json:"with,omitempty"`
+	Run        string            `json:"run,omitempty"`
+	Dir        string            `json:"working-directory,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
 }
 
 func shellCommand(command []string) string {
@@ -72,7 +77,11 @@ func (o options) workflow(dir string, createDir bool, modules []submodule) ([]by
 	if createDir {
 		steps = append(steps, step{Name: "working directory", Run: literal("mkdir -p -- " + quote(dir))})
 	}
-	steps = append(steps, step{Name: "offload", Run: literal(shellCommand(o.command)), Dir: literal(dir), Env: env})
+	steps = append(steps,
+		step{Name: "prepare output", ID: "prepare", Run: prepareOutput},
+		step{Name: "offload", ID: "command", Background: true, Run: literal(captureOutput(o.command)), Dir: literal(dir), Env: env},
+	)
+	steps = append(steps, outputWindows()...)
 	job := map[string]any{
 		"runs-on": []string{"self-hosted", "ci-" + o.capacity, "ci-cpu-" + o.cpu, o.arch,
 			"ci-job-${{ github.run_id }}-${{ github.run_attempt }}-piece-${{ strategy.job-index }}"},
@@ -95,6 +104,50 @@ func (o options) workflow(dir string, createDir bool, modules []submodule) ([]by
 		}
 	}
 	return data, problems, err
+}
+
+//go:embed show-window
+var showWindow string
+
+var prepareOutput = `d="$RUNNER_TEMP/offload"
+mkdir "$d"
+: > "$d/log"
+echo 0 > "$d/pos"
+cat > "$d/show-window" <<'OFFLOAD_EOF'
+` + showWindow + "OFFLOAD_EOF\n"
+
+func captureOutput(command []string) string {
+	// The runner invokes bash -e. Always signal completion after tee
+	// drains the pipe, then return the command's own status.
+	return `set +e
+{ ` + shellCommand(command) + `; } 2>&1 | /usr/bin/tee "$RUNNER_TEMP/offload/log"
+status=${PIPESTATUS[0]}
+/usr/bin/touch "$RUNNER_TEMP/offload/done"
+exit "$status"`
+}
+
+const windowCount = 124
+
+func outputWindows() []step {
+	const show = `bash "$RUNNER_TEMP/offload/show-window" `
+	const unfinished = "env.OFFLOAD_DONE != '1'"
+	var windows []step
+	for n := 1; n <= windowCount; n++ {
+		seconds := 60
+		if n <= 6 {
+			seconds = 10
+		} else if n <= 24 {
+			seconds = 30
+		}
+		windows = append(windows, step{
+			Name: fmt.Sprintf("${{ env.OFFLOAD_LINE || 'Output %d' }}", n),
+			Run:  show + fmt.Sprint(seconds), If: unfinished,
+		})
+	}
+	return append(windows,
+		step{Name: "wait", Wait: "command"},
+		step{Name: "rest", If: "always() && steps.prepare.outcome == 'success' && " + unfinished, Run: show + "5"},
+	)
 }
 
 // GitHub evaluates expressions before the shell sees the script.

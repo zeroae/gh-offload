@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -160,8 +162,8 @@ type job struct {
 }
 
 type jobStep struct {
-	Name, Conclusion string
-	Number           int
+	Name, Status, Conclusion string
+	Number                   int
 }
 
 func (api *github) url(path string) string {
@@ -373,6 +375,9 @@ func (api *github) runs(number int) (runPage, error) {
 func (api *github) jobs(id int64) ([]job, error) {
 	var page struct{ Jobs []job }
 	err := api.get(fmt.Sprintf("actions/runs/%d/jobs", id), &page)
+	for _, job := range page.Jobs {
+		slices.SortFunc(job.Steps, func(a, b jobStep) int { return cmp.Compare(a.Number, b.Number) })
+	}
 	return page.Jobs, err
 }
 
