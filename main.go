@@ -61,6 +61,7 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	rand.Read(nonce[:])
 	id := fmt.Sprintf("%x", nonce)
 	sha, err := g.send(snap, api.pushURL, id, o.command)
+	pushed := clock.Now()
 	if err != nil {
 		fmt.Fprintf(stderr, "offload %s: no result, cannot send Snapshot: %v\n", id, err)
 		return 125
@@ -71,7 +72,7 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	} else {
 		fmt.Fprintf(stderr, "  sent %d files, %d of them untracked\n", snap.files, snap.untracked)
 	}
-	f := follower{api: api, clock: clock, started: started, stdout: stdout, stderr: stderr}
+	f := follower{api: api, clock: clock, started: started, pushed: pushed, stdout: stdout, stderr: stderr}
 	code, err := f.follow(sha, func() {
 		if err := g.push(api.pushURL, id, "", sha); err != nil {
 			fmt.Fprintf(stderr, "  could not delete offload/%s: %v\n", id, err)
@@ -209,6 +210,15 @@ The command pushes a temporary offload/<id> branch. Other workflows that
 match the push can also run. Following to completion deletes the branch.
 After the run, stdout carries the command's combined output and stderr
 carries status messages and the run address.
+
+If GitHub refuses the push for missing workflow scope, run
+gh auth refresh -s workflow. If no matching run appears within 2 minutes
+of the push or the workflow ends without jobs, there is no result (125).
+
+If the run is still waiting for a machine at 2 minutes, gh offload warns once
+and keeps waiting. Check the runner setup and budget. On-Demand requests
+for 16 vCPUs never start. Press Ctrl-C to cancel. If GitHub drops a queued
+job after 24 hours, gh offload returns 125.
 
 Returns the command's exit code, including 0 on success. A refusal, failed
 checkout or other case with no result returns 125. If the command itself
