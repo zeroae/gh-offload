@@ -2,7 +2,7 @@
 
 Status: Proposed
 
-AWS can take back a Spot machine at any time, and a lost piece says nothing about the code. So the command runs each lost piece again by itself, up to two more times, for as long as it follows the offload. `gh offload retry <id>` uses the same way for the pieces a person chooses. A failed piece is never run again by itself.
+AWS can take back a Spot machine at any time, and a lost piece says nothing about the code. So the command runs each lost piece again by itself, up to two more times, for as long as it follows the offload. `gh offload retry <id>` uses the same way for every piece that didn't pass. A failed piece is never run again by itself.
 
 To run pieces again, the command pushes a new commit to the same offload branch: the same snapshot, with a workflow that lists only those pieces. An offload can therefore have several GitHub runs, and a piece's newest try is its result. The new try starts while the other pieces still run.
 
@@ -22,4 +22,4 @@ To run pieces again, the command pushes a new commit to the same offload branch:
 - `list`, `watch` and `cancel` have to gather all runs of an offload branch.
 - Each push also starts any other workflow of the repo that matches it, as ADR-0001-001 says of the first one.
 - The groups that hold a limit on pieces (ADR-0001-007) need the same names in every run of an offload, or the limit doesn't hold across tries.
-- A retry needs the snapshot, so it is certain only for as long as the offload branch exists. After that, it works if GitHub still has the commit (ADR-0001-010).
+- A retry needs the snapshot, so it is certain only for as long as the offload branch exists. After that, it is refused (ADR-0001-010).
