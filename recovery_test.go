@@ -402,6 +402,25 @@ func TestMissingCommandMetadataCannotTurnAWindowNamedOffloadIntoSuccess(t *testi
 	excludes(t, got.err, "exit 0")
 }
 
+func TestCancelledBeforeWindowOpensDoesNotRetryItsCompletedLog(t *testing.T) {
+	r := newRepo(t)
+	w := &windowRun{actions: newActions(r), cancelled: true, lastWindowConclusion: "cancelled",
+		windows: []windowLog{{time.Minute, stamp + "##[endgroup]\n" + stamp + "##[error]The operation was canceled.\n"}}}
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
+			return response(200, stamp+"before timeout\n"), nil
+		case strings.HasSuffix(req.URL.Path, "/annotations"):
+			return response(200, timeoutAnnotations), nil
+		}
+		return w.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, w.clock, "--timeout", "1", "--", "./slow")
+	if elapsed := w.clock.Now().Sub(w.start); elapsed > 71*time.Second || got.code != 124 || got.out != "before timeout\n" {
+		t.Fatalf("after %s got %d, stdout %q", elapsed, got.code, got.out)
+	}
+}
+
 func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r), cancelled: true}

@@ -101,6 +101,9 @@ func (f *follower) finishOutput(id int64, command, rest jobStep) error {
 		gap = true
 	default:
 		tail = f.readWindow(id, rest)
+		if err := f.api.ctx.Err(); err != nil {
+			return err
+		}
 		if tail.cut {
 			gap = true
 			if interrupted {
@@ -184,10 +187,16 @@ func (f *follower) readWindow(id int64, step jobStep) outputWindow {
 			return err
 		})
 		window, err := parseWindow(body.Bytes())
+		// A cancelled shell can stop before it prints either marker.
+		if readErr == nil && step.Conclusion != "success" {
+			best = window
+			best.cut = window.cut || err != nil
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if readErr == nil && (!window.cut || step.Conclusion != "success") {
+		if readErr == nil && !window.cut {
 			best = window
 			return nil
 		}

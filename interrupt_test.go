@@ -92,6 +92,8 @@ func TestSignalCommand(t *testing.T) {
 		at += "/actions/runs/24/jobs"
 	case "window read", "window retry":
 		at += "/actions/jobs/56/steps/6/logs"
+	case "final window":
+		at += "/actions/jobs/56/steps/130/logs"
 	case "log download":
 		at += "/actions/jobs/56/steps/3/logs"
 	case "after output":
@@ -150,7 +152,7 @@ func TestSignalCommand(t *testing.T) {
 				r.remote("update-ref", "refs/heads/"+a.ref, r.remote("rev-parse", "main"), a.sha)
 			}
 			switch scenario {
-			case "window read":
+			case "window read", "final window":
 				res := response(200, stamp+"::stop-commands::***\n"+stamp+"partial")
 				res.Body = io.NopCloser(io.MultiReader(res.Body, interruptRead(func() { sendSignal(req.Context()) })))
 				return res, nil
@@ -182,12 +184,15 @@ func TestSignalCommand(t *testing.T) {
 		if signalled && !discovering {
 			t.Fatalf("unexpected request after Ctrl-C: %s %s", req.Method, req.URL)
 		}
-		if scenario == "window read" || scenario == "window retry" {
+		if scenario == "window read" || scenario == "window retry" || scenario == "final window" {
 			w := windowRun{actions: a, windows: []windowLog{
 				{10 * time.Second, windowBody(stamp + "shown\n")},
 				{10 * time.Second, windowBody(stamp + "later\n")},
 				{10 * time.Second, windowBody("")},
 			}}
+			if scenario == "final window" {
+				w.windows, w.cancelled, w.rest = w.windows[:1], true, windowBody("")
+			}
 			return w.RoundTrip(req)
 		}
 		return a.RoundTrip(req)
@@ -202,7 +207,7 @@ func TestSignalCommand(t *testing.T) {
 		if cancelled || a.clock.Now().Sub(a.start) != 2*time.Minute {
 			t.Fatal("expected discovery to end at two minutes without sending a cancellation request")
 		}
-	case "before push", "log download", "after output", "discovery response", "cleanup", "closed pipe":
+	case "before push", "log download", "after output", "discovery response", "cleanup", "closed pipe", "final window":
 		if cancelled {
 			t.Fatal("sent a cancellation without an active run")
 		}
@@ -356,6 +361,16 @@ func TestClosedStdoutStillDeletesCompletedBranch(t *testing.T) {
 	}
 	contains(t, got.err, "no result", "broken pipe")
 	excludes(t, got.err, "cancel")
+}
+
+func TestCtrlCDuringFinalWindowKeepsShownLines(t *testing.T) {
+	r := newRepo(t)
+	got := signalCommand(t, r, "final window")
+	if got.code != 130 || got.out != "shown\n" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "interrupted, run already completed")
+	excludes(t, got.err, "output may be incomplete")
 }
 
 func TestCtrlCDuringWindowReadOrRetryKeepsShownLines(t *testing.T) {
