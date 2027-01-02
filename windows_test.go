@@ -22,11 +22,11 @@ type runnerStep struct {
 	Background              bool
 }
 
-func pushedSteps(t *testing.T, command string) []runnerStep {
+func pushedSteps(t *testing.T, command ...string) []runnerStep {
 	t.Helper()
 	r := newRepo(t)
 	a := newActions(r)
-	got := invoke(r.dir, a, a.clock, "--", "sh", "-c", command)
+	got := invoke(r.dir, a, a.clock, append([]string{"--"}, command...)...)
 	if got.code != 0 {
 		t.Fatalf("offload: %+v", got)
 	}
@@ -40,7 +40,7 @@ func pushedSteps(t *testing.T, command string) []runnerStep {
 }
 
 func TestPieceOutputWindows(t *testing.T) {
-	steps := pushedSteps(t, "echo hello")
+	steps := pushedSteps(t, "echo", "hello")
 	if len(steps) != 3+124+2 || steps[2].Name != "offload" || !steps[2].Background || steps[2].ID == "" {
 		t.Fatalf("expected checkout, preparation, background command, 124 windows, wait and remainder, got %d steps", len(steps))
 	}
@@ -76,10 +76,27 @@ func shellStep(t *testing.T, dir, script string) *exec.Cmd {
 	return cmd
 }
 
+func TestRunnerExecutesLiteralCommandName(t *testing.T) {
+	for _, name := range []string{"if", "FLAG=set"} {
+		t.Run(name, func(t *testing.T) {
+			steps := pushedSteps(t, name)
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\necho called\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := shellStep(t, dir, steps[1].Run+"\n"+steps[2].Run)
+			cmd.Env = append(cmd.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != "called\n" {
+				t.Fatalf("command %q: %q (%v)", name, out, err)
+			}
+		})
+	}
+}
+
 func TestRunnerShowsWholeLinesAcrossWindowsAndKeepsCommandExit(t *testing.T) {
 	// Hold the command open across the first window. Acknowledge a line
 	// while the window is still open, so end-only replay would fail.
-	steps := pushedSteps(t, `printf '::error::first\n'
+	steps := pushedSteps(t, "sh", "-c", `printf '::error::first\n'
 while [ ! -f acknowledged ]; do sleep 0.1; done
 printf '\033[32msecond\033[0m\npar' >&2
 while [ ! -f finish ]; do sleep 0.1; done

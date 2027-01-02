@@ -117,10 +117,11 @@ cat > "$d/show-window" <<'OFFLOAD_EOF'
 ` + showWindow + "OFFLOAD_EOF\n"
 
 func captureOutput(command []string) string {
+	// A quoted prefix keeps even a keyword or assignment in command position literal.
 	// The runner invokes bash -e. Always signal completion after tee
 	// drains the pipe, then return the command's own status.
 	return `set +e
-{ ` + shellCommand(command) + `; } 2>&1 | /usr/bin/tee "$RUNNER_TEMP/offload/log"
+{ ''` + shellCommand(command) + `; } 2>&1 | /usr/bin/tee "$RUNNER_TEMP/offload/log"
 status=${PIPESTATUS[0]}
 /usr/bin/touch "$RUNNER_TEMP/offload/done"
 exit "$status"`
