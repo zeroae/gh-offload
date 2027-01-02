@@ -45,7 +45,7 @@ while :; do
       # can tell which records actually appeared in the command log.
       awk -v from="$from" -v n="$records" -v commands="$commands" -v trailing="$trailing" '
         { n++ }
-        tolower($0) ~ /^[[:space:]]*::(debug|add-mask|add-matcher)( .*)?::|##\[(debug|add-mask|add-matcher)( [^]]*)?\]/ {
+        /^[^[:graph:]]*::.*::|##\[/ {
           commands++; trailing++; next
         }
         { trailing = 0 }

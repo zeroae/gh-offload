@@ -243,7 +243,8 @@ exit 7`)
 	position, replay, _ := strings.Cut(string(tail), "\n")
 	open, body, _ := strings.Cut(replay, "\n")
 	token, ok := strings.CutPrefix(open, "::stop-commands::")
-	if position != "offload-from 2" || !ok || token == "" || body != "partial\nlast\n::"+token+"::no-newline\n" {
+	// Two records preceded this window, including the ::error:: command.
+	if position != "offload-from 2 1" || !ok || token == "" || body != "partial\nlast\n::"+token+"::no-newline\n" {
 		t.Fatalf("second window: %q", tail)
 	}
 	contains(t, env(), "OFFLOAD_LINE=last\n", "OFFLOAD_DONE=1\n")

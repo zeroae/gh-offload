@@ -451,6 +451,12 @@ func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
 	// The command log omits add-mask but keeps the suspended debug command.
 	const first = "::stop-commands::***\n::debug::literal\n::***::\nfirst\n"
 	const shown = "::add-mask::***\n" + first + "second\n"
+	const stop = "::stop-commands::***\n"
+	const suspended = stop + "::debug::literal\n"
+	const fragment = "::debug::d\nfirst\nsaved"
+	steps := pushedSteps(t, "true")
+	literals := replayWindows(t, steps, "::stop-commands::syntheticResume\n::debug::literal\n")[0]
+	final := replayWindows(t, steps, fragment)[0]
 	for _, tc := range []struct {
 		name, body, conclusion, command, want string
 		warn                                  bool
@@ -460,6 +466,10 @@ func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
 		{"before stop marker", stamp + "##[endgroup]\n" + stamp + "##[error]The operation was canceled.\n", "cancelled", stamp + tail, tail, false},
 		{"short command log", windowAt(0, shown), "success", first, shown, true},
 		{"matching command log", windowAt(0, shown), "success", first + "second\n", shown, false},
+		{"consumed command", windowAt(0, "::set-output name=x::y\nfirst\n"), "success", "first\n", "::set-output name=x::y\nfirst\n", false},
+		{"missing literal", literals, "success", stop, suspended, true},
+		{"matching literal", literals, "success", suspended, suspended, false},
+		{"framed fragment", final, "cancelled", "first\nsaved\n", fragment, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo(t)
