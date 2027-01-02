@@ -33,13 +33,14 @@ func (ghTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type github struct {
-	ctx       context.Context
-	clock     clock
-	deadline  time.Time
-	retryWait func(time.Duration) error
-	client    *http.Client
-	repo      string
-	pushURL   string
+	ctx        context.Context
+	clock      clock
+	deadline   time.Time
+	onDeadline func()
+	retryAt    *time.Time // Shared across discovery, history and polling.
+	client     *http.Client
+	repo       string
+	pushURL    string
 }
 
 const repoPath = `([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?$`
@@ -103,7 +104,7 @@ func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, 
 	if _, err := g.checkPushURL(url); err != nil {
 		return nil, err
 	}
-	api := &github{ctx: g.ctx, clock: clock, repo: match[1], pushURL: url, client: &http.Client{
+	api := &github{ctx: g.ctx, clock: clock, retryAt: new(time.Time), repo: match[1], pushURL: url, client: &http.Client{
 		Transport: transport, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -192,6 +193,27 @@ func (api *github) get(path string, target any) error {
 	return err
 }
 
+// Discovery and history have hard deadlines. During polling, the
+// deadline fires the warning once, then the rest of any Retry-After
+// must elapse before another request.
+func (api *github) wait(delay time.Duration) error {
+	if !api.deadline.IsZero() {
+		remaining := max(0, api.deadline.Sub(api.clock.Now()))
+		if remaining <= delay {
+			if err := api.clock.Wait(api.ctx, remaining); err != nil {
+				return err
+			}
+			if api.onDeadline == nil {
+				return context.DeadlineExceeded
+			}
+			api.deadline = time.Time{}
+			api.onDeadline()
+			delay -= remaining
+		}
+	}
+	return api.clock.Wait(api.ctx, delay)
+}
+
 // Only retry GETs. Decode JSON after a complete read, and never replay
 // streamed log bytes once the caller has started printing them.
 func (api *github) read(client *http.Client, path string, target any) (io.ReadCloser, error) {
@@ -201,15 +223,26 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 	}
 	// A brief outage should not lose the result of a long command.
 	until := api.clock.Now().Add(5 * time.Minute)
+	// An advisory history check can run out of time before GitHub's
+	// rate limit resets. The next poll must honor the remaining wait.
+	if api.retryAt.After(until) {
+		return nil, fmt.Errorf("cannot read %s: rate limit exceeds retry budget", label)
+	}
+	if remaining := api.retryAt.Sub(api.clock.Now()); remaining > 0 {
+		if err := api.wait(remaining); err != nil {
+			return nil, err
+		}
+	}
 	backoff, missing := time.Second, 0
 	for {
 		bounded := *client
 		if !api.deadline.IsZero() {
 			remaining := api.deadline.Sub(api.clock.Now())
-			if remaining <= 0 {
-				return nil, context.DeadlineExceeded
+			if remaining > 0 {
+				bounded.Timeout = min(remaining, bounded.Timeout)
+			} else if err := api.wait(0); err != nil {
+				return nil, err
 			}
-			bounded.Timeout = min(remaining, bounded.Timeout)
 		}
 		res, err := getURL(api.ctx, &bounded, api.url(path))
 		delay := backoff
@@ -241,6 +274,7 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 						(res.Header.Get("X-RateLimit-Remaining") == "0" || res.Header.Get("Retry-After") == "") {
 						delay = max(delay, time.Unix(reset, 0).Sub(api.clock.Now()))
 					}
+					*api.retryAt = api.clock.Now().Add(delay)
 				case status < 500:
 					retry = false
 				}
@@ -252,18 +286,10 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 		if res == nil || res.StatusCode != http.StatusNotFound {
 			backoff = min(2*backoff, 30*time.Second)
 		}
-		if !api.deadline.IsZero() {
-			delay = min(delay, api.deadline.Sub(api.clock.Now()))
-		}
 		if !retry || api.clock.Now().Add(delay).After(until) {
 			return nil, fmt.Errorf("cannot read %s: %w", label, err)
 		}
-		if api.retryWait != nil {
-			err = api.retryWait(delay)
-		} else {
-			err = api.clock.Wait(api.ctx, delay)
-		}
-		if err != nil {
+		if err := api.wait(delay); err != nil {
 			return nil, err
 		}
 	}

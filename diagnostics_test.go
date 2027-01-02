@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -170,6 +171,8 @@ func TestRunnerSetupHintChecksOtherWorkflowsInShortHistory(t *testing.T) {
 		likely    bool
 	}{
 		{"earlier queued Offload", `{"status":"queued","labels":["ci-spot"]}`, false},
+		{"incomplete jobs", "", false},
+		{"truncated list", `{"labels":["ubuntu-latest"]}`, false},
 		{"other runners", `{"labels":["ubuntu-latest"],"runner_id":32}`, true},
 		{"requests our runners", `{"labels":["self-hosted","ci-spot","ci-cpu-8","x64"],"status":"queued"}`, false},
 	} {
@@ -179,7 +182,10 @@ func TestRunnerSetupHintChecksOtherWorkflowsInShortHistory(t *testing.T) {
 			history := roundTrip(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/repos/zeroae/example/actions/runs":
-					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+					if q.ref != "" {
+						if tt.name == "truncated list" {
+							return response(200, `{"total_count":3,"workflow_runs":[{"id":23},{"id":22}]}`), nil
+						}
 						if tt.name == "earlier queued Offload" {
 							return response(200, `{"total_count":2,"workflow_runs":[{"id":24},{"id":22,"path":".github/workflows/gh-offload.yml"}]}`), nil
 						}
@@ -191,6 +197,9 @@ func TestRunnerSetupHintChecksOtherWorkflowsInShortHistory(t *testing.T) {
 				case "/repos/zeroae/example/actions/runs/23/jobs":
 					return response(200, `{"jobs":[{"labels":["self-hosted","arm64","other"],"runner_id":31}]}`), nil
 				case "/repos/zeroae/example/actions/runs/22/jobs":
+					if tt.job == "" {
+						return response(200, `{}`), nil
+					}
 					return response(200, `{"jobs":[`+tt.job+`]}`), nil
 				}
 				return q.RoundTrip(req)
@@ -226,7 +235,7 @@ func TestRunnerSetupHintChecksEarlierOffloadsBeyondRecentRuns(t *testing.T) {
 			history := roundTrip(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/repos/zeroae/example/actions/runs":
-					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+					if q.ref != "" {
 						return response(200, `{"total_count":32,"workflow_runs":[`+strings.Join(recent, ",")+`]}`), nil
 					}
 				case "/repos/zeroae/example/actions/workflows/8/runs":
@@ -238,6 +247,7 @@ func TestRunnerSetupHintChecksEarlierOffloadsBeyondRecentRuns(t *testing.T) {
 					return response(200, `{"jobs":[`+tt.earlierJob+`]}`), nil
 				default:
 					if strings.HasSuffix(req.URL.Path, "/jobs") && strings.Contains(req.URL.Path, "/runs/1") {
+						q.clock.Sleep(200 * time.Millisecond)
 						return response(200, `{"jobs":[{"labels":["ubuntu-latest"]}]}`), nil
 					}
 				}
@@ -316,18 +326,28 @@ func TestStartJustBeforeTwoMinutesThenCheckoutFails(t *testing.T) {
 }
 
 func TestRunnerHistoryIncludesLargeWorkflowsAndHandlesMissingJobs(t *testing.T) {
-	for _, status := range []int{200, 403} {
+	for _, status := range []int{200, 403, 429} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			r := newRepo(t)
 			q := &queuedRun{actions: newActions(r), wait: 3 * time.Minute}
+			var resume time.Time
 			history := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if q.clock.Now().Before(resume) {
+					t.Fatal("polled before history rate limit reset")
+				}
 				switch req.URL.Path {
 				case "/repos/zeroae/example/actions/runs":
-					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+					if q.ref != "" {
 						return response(200, `{"total_count":2,"workflow_runs":[{"id":24},{"id":23}]}`), nil
 					}
 				case "/repos/zeroae/example/actions/runs/23/jobs":
 					if req.URL.Query().Get("page") == "2" {
+						if status == 429 {
+							resume = q.clock.Now().Add(90 * time.Second)
+							res := response(429, "")
+							res.Header = http.Header{"Retry-After": {"90"}}
+							return res, nil
+						}
 						return response(status, `{"total_count":101,"jobs":[{"labels":["self-hosted","ci-fargate","ci-job-23-1-build"]}]}`), nil
 					}
 					other := strings.Repeat(`{"labels":["ubuntu-latest"]},`, 100)
@@ -410,7 +430,7 @@ func TestLongQueueRespectsWarningAndRequestBudget(t *testing.T) {
 
 func TestRunListedAtDiscoveryDeadline(t *testing.T) {
 	r := newRepo(t)
-	q := &queuedRun{actions: newActions(r), wait: time.Minute}
+	q := &queuedRun{actions: newActions(r), wait: 119 * time.Second}
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/actions/runs") {
 			elapsed := q.clock.Now().Sub(q.start)
@@ -458,4 +478,34 @@ func TestRateLimitsDuringDiscoveryAndFollowing(t *testing.T) {
 		t.Fatalf("exit %d, output %q, stderr %q", code, out.String(), stderr.String())
 	}
 	excludes(t, stderr.String(), "likely")
+}
+
+func TestSlowQueuePollCannotHideWarning(t *testing.T) {
+	for _, suffix := range []string{"/runs/24", "/runs/24/jobs"} {
+		t.Run(suffix, func(t *testing.T) {
+			r := newRepo(t)
+			q := &queuedRun{actions: newActions(r), wait: 125 * time.Second}
+			var out, stderr bytes.Buffer
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				elapsed := q.clock.Now().Sub(q.start)
+				if elapsed > 2*time.Minute && !strings.Contains(stderr.String(), "Ctrl-C") {
+					t.Fatalf("warning delayed until %s", elapsed)
+				}
+				if strings.HasSuffix(req.URL.Path, suffix) && elapsed >= 105*time.Second && elapsed < 2*time.Minute {
+					// A 25s read would finish after the Piece starts.
+					if deadline, ok := req.Context().Deadline(); ok && time.Until(deadline) <= 2*time.Minute-elapsed {
+						q.clock.Sleep(2*time.Minute - elapsed)
+						return nil, context.DeadlineExceeded
+					}
+					q.clock.Sleep(25 * time.Second)
+				}
+				return q.RoundTrip(req)
+			})
+			code := run([]string{"--", "true"}, r.dir, &out, &stderr, transport, q.clock)
+			if code != 0 || out.String() != "hello\n" || strings.Count(stderr.String(), "Ctrl-C") != 1 {
+				t.Fatalf("exit %d, output %q, stderr %q", code, out.String(), stderr.String())
+			}
+			contains(t, stderr.String(), "started after 2m5s")
+		})
+	}
 }

@@ -82,23 +82,16 @@ func (f *follower) follow(sha string) (int, error) {
 		return 125, err
 	}
 	var queued, started, warned bool
-	warn := func(hint string) {
+	poll := *f.api
+	hint := setupPossible
+	poll.onDeadline = func() {
 		fmt.Fprintf(f.stderr, "  Still waiting after 2 minutes. The budget may be full. %s On-Demand requests for 16 vCPUs never start. Press Ctrl-C to cancel.\n", hint)
 		warned = true
 	}
-	poll := *f.api
-	poll.retryWait = func(delay time.Duration) error {
-		// Honor a Retry-After that spans the warning. History itself
-		// would need more requests during the rate limit.
-		remaining := max(0, startWait-f.clock.Now().Sub(f.pushed))
-		if !started && !warned && remaining <= delay {
-			if err := f.clock.Wait(poll.ctx, remaining); err != nil {
-				return err
-			}
-			warn("Check that this repo is set up for the runners.")
-			delay -= remaining
-		}
-		return f.clock.Wait(poll.ctx, delay)
+	// A run first listed at the deadline may already be running.
+	// Check its Piece before announcing a queue delay.
+	if !f.completed && run.Status != "in_progress" {
+		poll.deadline = f.pushed.Add(startWait)
 	}
 	for {
 		done := run.Status == "completed"
@@ -115,6 +108,10 @@ func (f *follower) follow(sha string) (int, error) {
 					if at.IsZero() {
 						at = f.clock.Now()
 					}
+					if !poll.deadline.IsZero() && !at.Before(poll.deadline) && !f.clock.Now().Before(poll.deadline) {
+						poll.onDeadline()
+					}
+					poll.deadline = time.Time{}
 					fmt.Fprintf(f.stderr, "  started after %s\n", max(0, at.Sub(f.started).Round(time.Second)))
 					started = true
 				}
@@ -137,13 +134,22 @@ func (f *follower) follow(sha string) (int, error) {
 			delay = 3 * time.Second
 		}
 		if !started && !warned {
-			if remaining := startWait - f.clock.Now().Sub(f.pushed); remaining > 0 {
-				delay = min(delay, remaining)
+			poll.deadline = f.pushed.Add(startWait)
+			// Leave time to inspect 30 other runs and poll once more
+			// for a Piece that starts just before the warning.
+			remaining := poll.deadline.Sub(f.clock.Now())
+			if remaining > 15*time.Second {
+				delay = min(delay, remaining-15*time.Second)
+			} else if remaining > time.Second {
+				if hint == setupPossible {
+					hint = f.api.setupHint(run, poll.deadline.Add(-time.Second))
+				}
+				delay = max(0, poll.deadline.Sub(f.clock.Now())-time.Second)
 			} else {
-				warn(f.api.setupHint(run))
+				delay = max(0, remaining)
 			}
 		}
-		if err := f.clock.Wait(f.api.ctx, delay); err != nil {
+		if err := poll.wait(delay); err != nil {
 			return 125, err
 		}
 		if err := poll.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {

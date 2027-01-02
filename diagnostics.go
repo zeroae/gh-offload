@@ -39,18 +39,18 @@ func (api *github) rejectedWorkflow(suite int64) error {
 	return errors.New(reason)
 }
 
+const setupPossible = "Check that this repo is set up for the runners."
+
 // The queued Piece already carries our labels. Check up to 30 other
 // runs, plus earlier Offloads even if they predate those runs.
-func (api github) setupHint(current workflowRun) string {
-	// This is an advisory check. A slow repo must not stall following.
-	api.deadline = api.clock.Now().Add(5 * time.Second)
-	const possible = "Check that this repo is set up for the runners."
+func (api github) setupHint(current workflowRun, deadline time.Time) string {
+	api.deadline = deadline
 	const likely = "This repo likely isn't set up for the runners"
 	const previous = "An earlier Offload got a machine."
 	const unknown = "Could not check all runner history."
 	var recent runPage
-	if api.get("actions/runs?per_page=31", &recent) != nil {
-		return possible + " " + unknown
+	if api.get("actions/runs?per_page=31", &recent) != nil || len(recent.Runs) == 0 || len(recent.Runs) < min(31, recent.Total) {
+		return setupPossible + " " + unknown
 	}
 	seen := map[int64]bool{current.ID: true}
 	for _, run := range recent.Runs {
@@ -59,31 +59,31 @@ func (api github) setupHint(current workflowRun) string {
 		}
 		jobs, err := api.historyJobs(run.ID)
 		if err != nil {
-			return possible + " " + unknown
+			return setupPossible + " " + unknown
 		}
 		seen[run.ID] = true
 		path, _, _ := strings.Cut(run.Path, "@")
 		for _, j := range jobs {
 			if path == workflowPath && j.gotMachine() {
-				return possible + " " + previous
+				return setupPossible + " " + previous
 			}
 			for _, label := range j.Labels {
 				if runnerLabel(label) {
-					return fmt.Sprintf("%s Found runner labels in %s.", possible, recentRuns(len(seen)-1))
+					return fmt.Sprintf("%s Found runner labels in %s.", setupPossible, recentRuns(len(seen)-1))
 				}
 			}
 		}
 	}
-	if len(recent.Runs) == 0 || len(seen) < min(31, recent.Total) {
-		return possible + " " + unknown
+	if len(seen) < len(recent.Runs) {
+		return setupPossible + " " + unknown
 	}
 	if recent.Total > len(seen) {
 		ran, err := api.earlierOffloadRan(current.WorkflowID, seen)
 		if err != nil {
-			return possible + " " + unknown
+			return setupPossible + " " + unknown
 		}
 		if ran {
-			return possible + " " + previous
+			return setupPossible + " " + previous
 		}
 	}
 	if len(seen) == 1 {
@@ -162,6 +162,9 @@ func (api *github) historyJobs(id int64) ([]job, error) {
 		path := fmt.Sprintf("actions/runs/%d/jobs?filter=all&per_page=100&page=%d", id, page)
 		if err := api.get(path, &result); err != nil {
 			return nil, err
+		}
+		if result.Jobs == nil {
+			return nil, errors.New("missing job history")
 		}
 		jobs = append(jobs, result.Jobs...)
 		if len(jobs) >= result.Total {
