@@ -52,12 +52,17 @@ secrets out of arguments and `--env` values. Both go into the workflow.
 For a false positive in a test fixture, put `betterleaks:allow` in a
 comment on the same line as the value. Explanations can go before or
 after the marker. Go files use Go comment syntax. In other supported
-formats, use a simple trailing comment without quotes.
+formats, use a simple trailing comment without quotes. Use LF or CRLF.
+Other line breaks, including a lone carriage return, stop recognition
+on that line and for the rest of the file.
 
 - Use `#` in shell scripts, Python and YAML, `#` or `;` in INI, and
   `#` or `//` in plain text (`.txt`). Separate the comment with whitespace.
+  In YAML, leave a space after the list dash and the key's colon, as in
+  `- example.org/name: "sample"`.
 - Use `//` in C, Java, JavaScript and TypeScript, and `--` in SQL and Lua.
-  In SQL, leave a space after `--`.
+  In SQL, leave a space after `--` or recognition stops. Lines of dashes
+  alone are fine.
   A single-line `/* … */` also works in those languages except Lua, and in CSS.
 - Use `<!-- … -->` in HTML and Markdown. HTML tags can stop recognition.
   Markdown fences with three backticks support a limited set of labels,

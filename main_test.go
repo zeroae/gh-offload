@@ -640,6 +640,16 @@ func TestRawAndAlternativeLiteralsCannotExemptFindings(t *testing.T) {
 	})
 }
 
+func TestUnusualLineBreaksCannotHideOpeningQuotes(t *testing.T) {
+	template := "const value = `first\n" + testToken + " // betterleaks:allow\nlast`"
+	checkRefusedMarkers(t, map[string]string{
+		"line.js":      "// note\u2028" + template,
+		"paragraph.js": "// note\u2029" + template,
+		"return.py":    "# note\rkey = '''first\n" + testToken + " # betterleaks:allow\nlast'''",
+		"next.yaml":    "# note\u0085key: 'first\n  " + testToken + " # betterleaks:allow\n  last'",
+	})
+}
+
 func TestMarkersInsideMultilineValuesCannotExemptFindings(t *testing.T) {
 	data := testToken + " # betterleaks:allow"
 	checkRefusedMarkers(t, map[string]string{
@@ -778,8 +788,8 @@ func TestRealCommentsAfterContractionsAndQuotedValues(t *testing.T) {
 	files := map[string]string{
 		"comment.sh":   "  # Don't edit this file\nkey=" + testToken + " # betterleaks:allow",
 		"comment.yaml": "# Set \"key\" first\nkey: '" + testToken + "' # betterleaks:allow",
-		"comment.js":   "// Don't edit\nlet key = '" + testToken + "'; // betterleaks:allow",
-		"comment.sql":  "-- Don't edit\nSELECT N'" + testToken + "' -- betterleaks:allow",
+		"comment.js":   "// Don't edit\r\nlet key = '" + testToken + "'; // betterleaks:allow",
+		"comment.sql":  "-- Don't edit\n--------\nSELECT N'" + testToken + "' -- betterleaks:allow",
 		"comment.lua":  "--Don't edit\nkey = '" + testToken + "' --betterleaks:allow",
 		"quoted.py":    "key = 'it\\'s " + testToken + "' # betterleaks:allow",
 		"quoted.js":    "let value = 'it\\'s " + testToken + "'; // betterleaks:allow",
@@ -787,6 +797,8 @@ func TestRealCommentsAfterContractionsAndQuotedValues(t *testing.T) {
 		"fixture.txt":  "Here we're using " + testToken + " # betterleaks:allow",
 		"fixture.yaml": "note: I'm using " + testToken + " # betterleaks:allow",
 		"quoted.yaml":  "note: \"" + testToken + "\" # betterleaks:allow",
+		"list.yaml":    "env:\n  - name: \"sample\"\n    value: " + testToken + " # betterleaks:allow",
+		"paths.yml":    "- example.org/name: '" + testToken + "' # betterleaks:allow",
 		"fenced.md":    "   ```sh\nkey='" + testToken + "' # betterleaks:allow\n   ```\n" + testToken + " <!-- betterleaks:allow -->",
 		"function.py":  "def sample(): return'" + testToken + "' # betterleaks:allow",
 		"function.js":  "function sample() { return'" + testToken + "' } // betterleaks:allow",

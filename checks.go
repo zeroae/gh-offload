@@ -109,10 +109,9 @@ func (s commentSyntax) startsLineComment(text string, i int) bool {
 
 // In prose and YAML, punctuation in a plain label can look like a quote.
 // Accept a quoted value only as a complete field, optionally with a comment.
-var fieldPrefix = regexp.MustCompile(`^[ \t]*(?:(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*:|-)[ \t]+)?$`)
+var fieldPrefix = regexp.MustCompile(`^[ \t]*(?:-[ \t]+)?(?:[a-zA-Z0-9_][a-zA-Z0-9_./-]*:[ \t]+)?$`)
 
 func (s commentSyntax) endsField(after string) bool {
-	after = strings.TrimSuffix(after, "\r")
 	rest := strings.TrimLeft(after, " \t")
 	if rest == "" || rest == after {
 		return rest == ""
@@ -147,8 +146,15 @@ func allowLines(path, body string) map[int]bool {
 	apostrophes := syntax.prose && onlyContractions(body)
 	fenced := false
 	line := 0
-	for text := range strings.SplitSeq(body, "\n") {
+	for raw := range strings.Lines(body) {
 		line++
+		// Keep the detector's LF line numbers. Other breaks can end a
+		// comment before a quote that would otherwise go unnoticed.
+		text := strings.TrimSuffix(raw, "\r\n")
+		text = strings.TrimSuffix(text, "\n")
+		if strings.ContainsAny(text, "\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029") {
+			return allowed
+		}
 		if syntax == (commentSyntax{}) {
 			return allowed // An unsupported fence may contain literal backticks.
 		}
@@ -159,7 +165,7 @@ func allowLines(path, body string) map[int]bool {
 				if len(text)-len(trimmed) > 3 {
 					return allowed // Indented code, not a fence.
 				}
-				lang = strings.Trim(lang, " \t\r")
+				lang = strings.Trim(lang, " \t")
 				if fenced && lang == "" {
 					syntax = commentsFor(ext)
 				} else if !fenced && lang != "" {
@@ -194,7 +200,10 @@ func allowLines(path, body string) map[int]bool {
 				continue
 			}
 			if syntax.line == "--" && strings.HasPrefix(rest, "--") && len(rest) > 2 {
-				if rest[2] == '[' || syntax == commentsFor(".sql") && !strings.ContainsRune(" \t\r", rune(rest[2])) {
+				if strings.Trim(text, " \t-") == "" {
+					break // A divider cannot hide a quote.
+				}
+				if rest[2] == '[' || syntax == commentsFor(".sql") && !strings.ContainsRune(" \t", rune(rest[2])) {
 					return allowed // Could be a Lua long comment or SQL subtraction.
 				}
 			}
@@ -202,7 +211,7 @@ func allowLines(path, body string) map[int]bool {
 			if block || syntax.startsLineComment(text, i) {
 				// Quotes in a standalone line comment cannot open a value.
 				if !block && strings.Trim(text[:i], " \t") == "" && !marker.MatchString(rest) {
-					if strings.HasSuffix(strings.TrimRight(rest, " \t\r"), "\\") {
+					if strings.HasSuffix(strings.TrimRight(rest, " \t"), "\\") {
 						return allowed // Possible line continuation.
 					}
 					break
