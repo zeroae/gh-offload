@@ -507,6 +507,60 @@ func TestBrokenWindowDownloadsKeepCompleteLinesWhenRecoveryIsUnavailable(t *test
 	contains(t, got.err, "output may be incomplete", "exit 0 after")
 }
 
+func TestInterruptedWindowKeepsCompleteLinesAcrossShorterRetries(t *testing.T) {
+	const first = stamp + "offload-from 0\n" + stamp + "::stop-commands::***\n" + stamp + "first\n"
+	const saved = first + stamp + "saved\n"
+	const cancelled = `[{"annotation_level":"failure","message":"The run was canceled by @example."}]`
+	for _, tc := range []struct {
+		name, conclusion, retry, annotations, command, want string
+		code                                                int
+	}{
+		{"missing log", "cancelled", stamp + "##[endgroup]\n", timeoutAnnotations, "", "first\nsaved\n", 124},
+		{"overlap", "failure", first + stamp + "sa", cancelled, "first\nsaved\n::more\n", "first\nsaved\n::more\n", 130},
+		{"final fragment", "cancelled", saved + stamp + "::***::no-newline\n", cancelled, "first\nsaved\n", "first\nsaved", 130},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRepo(t)
+			w := &windowRun{actions: newActions(r), cancelled: true, lastWindowConclusion: tc.conclusion,
+				windows: []windowLog{{time.Minute, tc.retry}}}
+			var out, stderr bytes.Buffer
+			reads := 0
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/steps/5/logs"):
+					reads++
+					if reads == 1 {
+						res := response(200, saved+stamp+"::")
+						res.Body = io.NopCloser(io.MultiReader(res.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
+						return res, nil
+					}
+				case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
+					if !strings.HasPrefix(out.String(), "first\nsaved") {
+						t.Fatalf("before command recovery, stdout %q", out.String())
+					}
+					if tc.command == "" {
+						return response(404, ""), nil
+					}
+					return response(200, tc.command), nil
+				case strings.HasSuffix(req.URL.Path, "/annotations"):
+					return response(200, tc.annotations), nil
+				}
+				return w.RoundTrip(req)
+			})
+			code := run([]string{"--timeout", "1", "--", "./slow"}, r.dir, &out, &stderr, transport, w.clock)
+			if reads != 2 || code != tc.code || out.String() != tc.want {
+				t.Fatalf("after %d window reads got %d, stdout %q, stderr %q", reads, code, out.String(), stderr.String())
+			}
+			if tc.command == "" {
+				contains(t, stderr.String(), "output may be incomplete", "timed out (1m limit, 124)")
+			} else {
+				excludes(t, stderr.String(), "output may be incomplete")
+				contains(t, stderr.String(), "cancelled on GitHub (130)")
+			}
+		})
+	}
+}
+
 func TestFinalWindowAfterMissingMetadataKeepsTheLastFragment(t *testing.T) {
 	r := newRepo(t)
 	w := &windowRun{actions: newActions(r), windows: []windowLog{

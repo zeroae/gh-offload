@@ -279,6 +279,16 @@ type outputWindow struct {
 	positioned bool
 }
 
+// Compare whole records as replayed. A complete retry may tell us
+// the last newline in a broken download was only framing.
+func (w outputWindow) replaySize() int {
+	n := len(w.lines)
+	if n > 0 && w.lines[n-1] != '\n' {
+		n++
+	}
+	return n
+}
+
 // A failed download can be retried until we commit any bytes to stdout.
 // If every attempt breaks, retain the longest prefix of whole lines.
 func (f *follower) readWindow(id int64, step jobStep) outputWindow {
@@ -290,16 +300,24 @@ func (f *follower) readWindow(id int64, step jobStep) outputWindow {
 			return err
 		})
 		window, err := parseWindow(body.Bytes())
-		// A cancelled shell can stop before it prints either marker.
-		if readErr == nil && (step.Conclusion != "success" || err == nil && !window.cut) {
-			best = window
-			best.cut = window.cut || err != nil
+		// An interrupted shell can stop before either marker. End retries
+		// on a finished download without losing a longer prefix.
+		if readErr == nil && step.Conclusion != "success" {
+			if err != nil || window.replaySize() < best.replaySize() {
+				best.cut = true
+			} else {
+				best = window
+			}
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if len(window.lines) > len(best.lines) {
+		if readErr == nil && !window.cut {
+			best = window
+			return nil
+		}
+		if window.replaySize() > best.replaySize() {
 			best = window
 		}
 		if readErr != nil {
