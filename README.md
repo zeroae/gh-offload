@@ -52,11 +52,16 @@ secrets out of arguments and `--env` values. Both go into the workflow.
 For a false positive in a test fixture, put `betterleaks:allow` in a
 comment on the same line as the value. Explanations can go before or
 after the marker. Go files use Go comment syntax. For other files the
-command makes a best-effort check for trailing comments. Use `#` in
-shell scripts and Python. Other files can also use `//`, `/*` or `<!--`.
-The command recognizes `--` only in SQL and Lua, and `;` only in INI.
-JSON, JSONL, NDJSON and the generated workflow have no line exceptions.
-For other syntax use `--allow <path>` after checking the whole file.
+command recognizes a limited set of trailing comments, including `#` in
+shell scripts, Python and YAML, `//` and `/* … */` in JavaScript, `--` in
+SQL and Lua, `;` in INI and `<!-- … -->` in Markdown. In plain text
+(`.txt`), separate `#` or `//` from the value with whitespace.
+
+A marker inside a quoted value gives no exception. If the command cannot
+tell where data ends, for example at a shell here document, it stops
+recognizing exceptions for the rest of that file. JSON, JSONL, NDJSON,
+the generated workflow and unknown formats have no line exceptions.
+Use `--allow <path>` only after checking the whole file.
 
 ## Choose a runner and time limit
 

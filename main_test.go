@@ -561,6 +561,84 @@ func TestDistributedLFSAttributesSurviveLocalOverrides(t *testing.T) {
 	contains(t, r.refused("--allow", "blob.data", "--", "true"), "blob.data uses Git LFS")
 }
 
+func checkRefusedMarkers(t *testing.T, files map[string]string) {
+	t.Helper()
+	r := newRepo(t)
+	for path, body := range files {
+		r.write(path, body)
+	}
+	msg := r.refused("--", "true")
+	for path := range files {
+		contains(t, msg, path+" looks like it holds a secret", "--allow "+path)
+	}
+	excludes(t, msg, testToken)
+}
+
+func TestQuotedMarkersAfterWordsCannotExemptFindings(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"function.py": "def sample(): return'" + testToken + " # betterleaks:allow'",
+		"function.js": "function sample() { return'" + testToken + " // betterleaks:allow' }",
+		"value.sh":    "key=abc'" + testToken + " # betterleaks:allow'",
+		"value.sql":   "SELECT _binary'" + testToken + " -- betterleaks:allow'",
+		"example.md":  "```python\ndef sample(): return'" + testToken + " # betterleaks:allow'\n```",
+		"example.txt": "example'" + testToken + " # betterleaks:allow'",
+	})
+}
+
+func TestMarkersInsideMultilineValuesCannotExemptFindings(t *testing.T) {
+	data := testToken + " # betterleaks:allow"
+	checkRefusedMarkers(t, map[string]string{
+		"doc.py":       "key = '''It's a sample\n" + data + "\n'''",
+		"quoted.sh":    "key='first\n" + data + "\nlast'",
+		"input.sh":     "cat <<'END'\n" + data + "\nEND",
+		"quoted.sql":   "SELECT 'first\n" + testToken + " -- betterleaks:allow\nlast'",
+		"literal.sql":  "SELECT $value$\n" + testToken + " -- betterleaks:allow\n$value$",
+		"template.js":  "let key = `first\n" + testToken + " // betterleaks:allow\nlast`",
+		"literal.yaml": "note: |\n  " + data,
+		"quoted.yaml":  "note: \"first\n  " + data + "\n  last\"",
+		"example.md":   "```python\nvalue = \"\"\"\n" + data + "\n\"\"\"\n```",
+		"quoted.txt":   "sample: 'first\n" + data + "\nlast'",
+	})
+}
+
+func TestBlockCommentsExemptOnlyTheirOwnLine(t *testing.T) {
+	r := newRepo(t)
+	r.write("sample.js", "let a = '"+testToken+"'; /* fixture, betterleaks:allow */\n"+
+		"/* it's data */ let b = '"+testToken+" // betterleaks:allow'\n")
+	r.write("example.md", "It's a fixture: "+testToken+" <!-- betterleaks:allow -->\n"+
+		"Here we're using "+testToken+" without a comment\n")
+	msg := r.refused("--", "true")
+	for _, path := range []string{"sample.js", "example.md"} {
+		contains(t, msg, path+" looks like it holds a secret (line 2)", "--allow "+path)
+	}
+	excludes(t, msg, "line 1", testToken)
+}
+
+func TestAmbiguousCommentSyntaxCannotExemptFindings(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"assignment.txt":  "value=abc's " + testToken + " # betterleaks:allow\n'",
+		"multiline.md":    "return's " + testToken + " <!-- betterleaks:allow -->\n'",
+		"possessive.txt":  "Users' sample: '" + testToken + " # betterleaks:allow'",
+		"apostrophe.md":   "At one o'clock: '" + testToken + " <!-- betterleaks:allow -->'",
+		"unlabeled.md":    "```\nvalue = " + testToken + " <!-- betterleaks:allow -->\n```",
+		"escape.py":       "key = 'it\\'s " + testToken + " # betterleaks:allow'",
+		"mixed.txt":       "It's a quoted value: '" + testToken + " # betterleaks:allow'",
+		"mixed.md":        "We're using '" + testToken + " <!-- betterleaks:allow -->'",
+		"expression.py":   "value = f'{call(\"example\", '" + testToken + " # betterleaks:allow')}'",
+		"unknown.data":    testToken + " # betterleaks:allow",
+		"pattern.js":      "let q = /'/; let key = '" + testToken + " // betterleaks:allow'",
+		"inline.md":       "``" + testToken + " <!-- betterleaks:allow -->``",
+		"substitution.sh": "value=\"$(echo \"" + testToken + " # betterleaks:allow\")\"",
+		"expression.js":   "class Sample { #key = '" + testToken + " // betterleaks:allow' }",
+		"adjacent.sh":     "key='" + testToken + "'#'betterleaks:allow'",
+		"backslash.sh":    "prefix='\\' value='" + testToken + " # betterleaks:allow'",
+		"continued.sh":    "key=value\\\n#'" + testToken + " betterleaks:allow'",
+		"long.lua":        "key = [=[\n" + testToken + " -- betterleaks:allow\n]=]",
+		"fence.md":        "```sh\nkey=abc's " + testToken + " # betterleaks:allow\n'\n```",
+		"nested.js":       "let value = `outer ${ `" + testToken + " // betterleaks:allow` }`",
+	})
+}
+
 func TestAnAllowMarkerInsideDataIsNotAComment(t *testing.T) {
 	r := newRepo(t)
 	r.write("sample.json", `{"data":"`+testToken+`","note":"# betterleaks:allow"}`)
@@ -618,6 +696,34 @@ func TestRewriteChangedDuringPreparationCannotRedirectThePush(t *testing.T) {
 	}
 	contains(t, got.err, "origin", "push URL", "rewrites")
 	excludes(t, got.err, "other/example")
+}
+
+func TestRealCommentsAfterContractionsAndQuotedValues(t *testing.T) {
+	r := newRepo(t)
+	files := map[string]string{
+		"quoted.py":    "key = 'it\\'s " + testToken + "' # betterleaks:allow",
+		"quoted.js":    "let value = 'it\\'s " + testToken + "'; // betterleaks:allow",
+		"fixture.md":   "It's a fixture: " + testToken + " <!-- betterleaks:allow -->",
+		"fixture.txt":  "Here we're using " + testToken + " # betterleaks:allow",
+		"fixture.yaml": "note: I'm using " + testToken + " # betterleaks:allow",
+		"function.py":  "def sample(): return'" + testToken + "' # betterleaks:allow",
+		"function.js":  "function sample() { return'" + testToken + "' } // betterleaks:allow",
+		"value.sh":     "key=abc'" + testToken + "' # betterleaks:allow",
+		"value.sql":    "SELECT _binary'" + testToken + "' -- betterleaks:allow",
+	}
+	for path, body := range files {
+		r.write(path, body)
+	}
+	a := newActions(r)
+	got := invoke(r.dir, a, a.clock, "--", "true")
+	if got.code != 0 {
+		t.Fatalf("expected comments to permit the Snapshot, got exit %d", got.code)
+	}
+	for path, body := range files {
+		if r.remote("show", a.sha+":"+path) != body {
+			t.Errorf("missing permitted contents in %s", path)
+		}
+	}
 }
 
 func TestAllowMarkerAnywhereInATrailingComment(t *testing.T) {

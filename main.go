@@ -235,8 +235,10 @@ worktrees and edits hidden by skip-worktree or assume-unchanged. Unpushed
 history stays local. The command leaves your branch, index and files alone.
 
 New or changed files over 10 MB or with likely secrets stop the push.
-A betterleaks:allow comment exempts its line from content checks.
+A recognized betterleaks:allow comment exempts its line from content checks.
 Use # in shell scripts and Python. Only SQL and Lua accept -- comments.
+Quoted markers and ambiguous syntax give no exception. If the end of a
+value is unclear, later lines in that file stay subject to checks.
 JSON, JSONL, NDJSON and the generated workflow have no line exceptions.
 Git LFS files always stop the push.
 Arguments and environment values go into .github/workflows/gh-offload.yml.

@@ -57,74 +57,163 @@ func goAllowLines(body string) map[int]bool {
 	}
 }
 
-// Outside Go, recognize common trailing comments conservatively. A
-// backtick string can span lines. A delimiter in quoted data is literal.
+// Recognize a limited set of comment forms. Unknown formats have no
+// exceptions. Stop at syntax that can introduce data we can't skip safely.
+type commentSyntax struct {
+	line, alternate string
+	open, close     string
+	space, prose    bool
+	escapes         bool
+	stop            string // possible starts of unsupported literals
+	nested          string // interpolation inside a quoted value
+}
+
+func commentsFor(ext string) commentSyntax {
+	switch ext {
+	case "", ".sh", ".bash", ".zsh":
+		return commentSyntax{line: "#", space: true, stop: "<`"}
+	case ".py", ".python":
+		return commentSyntax{line: "#", escapes: true, nested: "{"}
+	case ".yaml", ".yml":
+		return commentSyntax{line: "#", space: true, prose: true, stop: "|>"}
+	case ".ini":
+		return commentSyntax{line: "#", alternate: ";", space: true}
+	case ".js", ".ts", ".javascript":
+		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/", stop: "/"}
+	case ".c", ".h", ".java":
+		return commentSyntax{line: "//", escapes: true, open: "/*", close: "*/"}
+	case ".css":
+		return commentSyntax{open: "/*", close: "*/"}
+	case ".sql":
+		return commentSyntax{line: "--", open: "/*", close: "*/", stop: "$["}
+	case ".lua":
+		return commentSyntax{line: "--", escapes: true, stop: "["}
+	case ".md", ".markdown", ".html":
+		return commentSyntax{open: "<!--", close: "-->", prose: true, stop: "<~"}
+	case ".txt":
+		return commentSyntax{line: "#", alternate: "//", space: true, prose: true}
+	}
+	return commentSyntax{}
+}
+
+func (s commentSyntax) startsLineComment(text string, i int) bool {
+	if s.space && i > 0 && text[i-1] != ' ' && text[i-1] != '\t' {
+		return false
+	}
+	return (s.line != "" && strings.HasPrefix(text[i:], s.line)) ||
+		(s.alternate != "" && strings.HasPrefix(text[i:], s.alternate))
+}
+
+var contraction = regexp.MustCompile(`(?i)(?:^|[ \t])[a-z]+'(?:s|t|re|m|d|ve|ll)\b`)
+
+// A closing quote can be on a later line. Only treat apostrophes as
+// punctuation if every one in the file is part of a prose contraction.
+func onlyContractions(body string) bool {
+	for text := range strings.SplitSeq(body, "\n") {
+		if strings.Contains(text, "'") && (strings.Count(text, "'") != 1 || !contraction.MatchString(text)) {
+			return false
+		}
+	}
+	return true
+}
+
 func allowLines(path, body string) map[int]bool {
-	ext := strings.ToLower(filepath.Ext(path))
 	if path == workflowPath || !strings.Contains(body, "betterleaks:allow") {
 		return nil
 	}
-	switch ext {
-	case ".go":
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".go" {
 		return goAllowLines(body)
-	case ".json", ".jsonl", ".ndjson":
-		return nil
 	}
-	hashOnly := ext == ".sh" || ext == ".bash" || ext == ".zsh" || ext == ".py"
-	prose := ext == ".md" || ext == ".markdown" || ext == ".txt"
+
 	allowed := map[int]bool{}
-	var quote byte
+	syntax := commentsFor(ext)
+	apostrophes := syntax.prose && onlyContractions(body)
+	var quote string
+	fenced := false
 	line := 0
 	for text := range strings.SplitSeq(body, "\n") {
 		line++
+		if (ext == ".md" || ext == ".markdown") && quote == "" {
+			// Use the example's syntax inside a labeled Markdown fence.
+			if lang, ok := strings.CutPrefix(strings.TrimSpace(text), "```"); ok {
+				if fenced && lang == "" {
+					syntax = commentsFor(ext)
+				} else if !fenced && lang != "" {
+					syntax = commentsFor("." + lang)
+				} else {
+					return allowed
+				}
+				fenced = !fenced
+				continue
+			}
+		}
+		if syntax == (commentSyntax{}) {
+			return allowed
+		}
 		for i := 0; i < len(text); i++ {
-			c := text[i]
-			if quote != 0 {
-				if c == '\\' {
-					i++
-				} else if c == quote {
-					quote = 0
+			c, rest := text[i], text[i:]
+			if c == '\\' && quote != "" && syntax.escapes {
+				i++
+				continue
+			}
+			if c == '\\' || strings.HasPrefix(rest, "${") || strings.HasPrefix(rest, "$(") {
+				return allowed // Escapes and nested expressions vary by dialect.
+			}
+			if quote != "" {
+				if syntax.nested != "" && strings.HasPrefix(rest, syntax.nested) {
+					return allowed
+				}
+				if strings.HasPrefix(rest, quote) {
+					i += len(quote) - 1
+					quote = ""
 				}
 				continue
 			}
-			// Allow contractions like don't, but keep short string prefixes like b' and fr'.
-			if c == '\'' && i >= 3 && i+1 < len(text) && isLetter(text[i+1]) &&
-				isLetter(text[i-3]) && isLetter(text[i-2]) && isLetter(text[i-1]) {
+			if syntax.open != "" && strings.HasPrefix(rest, syntax.open) {
+				comment, after, closed := strings.Cut(rest[len(syntax.open):], syntax.close)
+				if !closed || strings.Contains(comment, syntax.open) {
+					return allowed
+				}
+				if marker.MatchString(comment) {
+					allowed[line] = true
+				}
+				i = len(text) - len(after) - 1
 				continue
+			}
+			if syntax.line == "--" && strings.HasPrefix(rest, "--[") {
+				return allowed // Lua long comment
+			}
+			if syntax.startsLineComment(text, i) {
+				if marker.MatchString(rest) {
+					allowed[line] = true
+				}
+				break
+			}
+			if strings.ContainsRune(syntax.stop, rune(c)) {
+				return allowed
+			}
+			if c == '\'' && syntax.prose {
+				if apostrophes {
+					continue
+				}
+				if i > 0 && !strings.ContainsRune(" \t", rune(text[i-1])) {
+					return allowed // A possessive or a string prefix is ambiguous.
+				}
 			}
 			if c == '\'' || c == '"' || c == '`' {
-				quote = c
-				continue
+				if strings.HasPrefix(rest, "``") {
+					return allowed
+				}
+				quote = rest[:1]
+				if len(rest) >= 3 && rest[1] == c && rest[2] == c {
+					quote = rest[:3]
+					i += 2
+				}
 			}
-			if i > 0 && !strings.ContainsRune(" \t;'\"`)]}", rune(text[i-1])) {
-				continue
-			}
-			if hashOnly && c != '#' {
-				continue
-			}
-			rest := text[i:]
-			switch {
-			case c == '#', c == ';' && ext == ".ini", strings.HasPrefix(rest, "//"):
-			case (ext == ".sql" || ext == ".lua") && strings.HasPrefix(rest, "--"):
-			case strings.HasPrefix(rest, "/*"):
-				rest, _, _ = strings.Cut(rest, "*/")
-			case strings.HasPrefix(rest, "<!--"):
-				rest, _, _ = strings.Cut(rest, "-->")
-			default:
-				continue
-			}
-			allowed[line] = marker.MatchString(rest)
-			break
-		}
-		if prose || quote != '`' {
-			quote = 0
 		}
 	}
 	return allowed
-}
-
-func isLetter(b byte) bool {
-	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 func (s *snapshot) check(g gitRepo, o options, untracked map[string]bool) ([]string, error) {
