@@ -514,10 +514,12 @@ func TestSlowJobsReadAfterQueueEndsBeforeTwoMinutes(t *testing.T) {
 	// The run is completed or in progress when the slow jobs read begins.
 	for _, tt := range []struct {
 		wait, latency, jobsLatency time.Duration
+		history                    int
 	}{
-		{107 * time.Second, 600 * time.Millisecond, 4 * time.Second},
-		{110 * time.Second, 600 * time.Millisecond, 600 * time.Millisecond},
-		{110 * time.Second, 1200 * time.Millisecond, 4 * time.Second},
+		{107 * time.Second, 600 * time.Millisecond, 4 * time.Second, 0},
+		{110 * time.Second, 600 * time.Millisecond, 600 * time.Millisecond, 0},
+		{110 * time.Second, 1200 * time.Millisecond, 4 * time.Second, 0},
+		{116 * time.Second, 1100 * time.Millisecond, 1100 * time.Millisecond, 30},
 	} {
 		t.Run(tt.wait.String()+"/"+tt.latency.String(), func(t *testing.T) {
 			r := newRepo(t)
@@ -529,10 +531,20 @@ func TestSlowJobsReadAfterQueueEndsBeforeTwoMinutes(t *testing.T) {
 						latency = tt.jobsLatency
 					}
 					if deadline, ok := req.Context().Deadline(); ok && time.Until(deadline) < latency {
-						q.clock.Sleep(2*time.Minute - q.clock.Now().Sub(q.start))
+						q.clock.Sleep(time.Until(deadline))
 						return nil, context.DeadlineExceeded
 					}
 					q.clock.Sleep(latency)
+				}
+				if tt.history > 0 && q.ref != "" && strings.HasSuffix(req.URL.Path, "/actions/runs") {
+					recent := []string{`{"id":24}`}
+					for i := range tt.history {
+						recent = append(recent, fmt.Sprintf(`{"id":%d}`, 100+i))
+					}
+					return response(200, `{"total_count":31,"workflow_runs":[`+strings.Join(recent, ",")+`]}`), nil
+				}
+				if req.URL.Query().Get("filter") == "all" {
+					return response(200, `{"jobs":[{"labels":["ubuntu-latest"]}]}`), nil
 				}
 				return q.RoundTrip(req)
 			})

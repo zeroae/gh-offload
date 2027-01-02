@@ -143,16 +143,12 @@ func (f *follower) follow(sha string) (int, error) {
 			remaining := poll.deadline.Sub(f.clock.Now())
 			if remaining > 15*time.Second {
 				delay = min(delay, remaining-15*time.Second)
+			} else if remaining > time.Second && hint == setupPossible {
+				pollAt := warnAt.Add(-3 * time.Second)
+				hint = f.api.setupHint(run, pollAt)
+				delay = max(0, pollAt.Sub(f.clock.Now()))
 			} else if remaining > time.Second {
-				if hint == setupPossible {
-					hint = f.api.setupHint(run, poll.deadline.Add(-time.Second))
-				}
-				remaining = poll.deadline.Sub(f.clock.Now())
-				if remaining > 3*time.Second {
-					delay = remaining - 3*time.Second
-				} else {
-					delay = max(0, remaining-time.Second)
-				}
+				delay = remaining - time.Second
 			} else {
 				delay = max(0, remaining)
 			}
