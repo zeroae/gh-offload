@@ -33,7 +33,9 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 	// page per poll. A busy repository cannot consume the request budget.
 	api := *f.api
 	api.deadline = f.pushed.Add(startWait)
-	older := 2
+	// GitHub may list the match after we already passed its page.
+	// Revisit recent pages, growing the search by one page each pass.
+	older, last := 2, 2
 	for f.clock.Now().Sub(f.pushed) < startWait {
 		for _, number := range []int{1, older} {
 			page, err := api.runs(number)
@@ -56,7 +58,10 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 				older = 2
 				break
 			}
-			if number > 1 {
+			if number == last {
+				older = 2
+				last++
+			} else if number > 1 {
 				older++
 			}
 		}

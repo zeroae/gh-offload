@@ -728,8 +728,10 @@ func TestMatchingRunBeyondTheFirstPage(t *testing.T) {
 	a := newActions(r)
 	newer := strings.TrimSuffix(strings.Repeat(`{"id":25,"head_sha":"other","event":"push","path":"other.yml"},`, 100), ",")
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(req.URL.Path, "/actions/runs") && req.URL.Query().Get("page") != "2" {
-			return response(200, `{"total_count":101,"workflow_runs":[`+newer+`]}`), nil
+		// The match only becomes visible after the first scan. There are
+		// thousands of older pages, so searching to the end cannot work.
+		if strings.HasSuffix(req.URL.Path, "/actions/runs") && (req.URL.Query().Get("page") != "2" || a.clock.Now().Sub(a.start) < 2*time.Second) {
+			return response(200, `{"total_count":500000,"workflow_runs":[`+newer+`]}`), nil
 		}
 		return a.RoundTrip(req)
 	})
