@@ -169,15 +169,13 @@ func TestPieceTimeoutStillReturns124WithoutALog(t *testing.T) {
 func TestCancelledJobWithoutMatchingTimeLimitHasNoResult(t *testing.T) {
 	// This command followed the run to completion without receiving Ctrl-C.
 	for _, tc := range []struct{ name, annotations string }{
-		{"cancelled by request", `[
-			{"annotation_level":"failure","message":"The run was canceled by example."},
-			{"annotation_level":"failure","message":"The operation was canceled."}]`},
+		{"cancel warning", `[{"annotation_level":"warning","message":"The run was canceled by example."}]`},
 		{"warning", `[{"annotation_level":"warning","message":"The job has exceeded the maximum execution time of 1m0s"}]`},
 		{"different limit", `[{"annotation_level":"failure","message":"The job has exceeded the maximum execution time of 10m0s"}]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := runCancelledJob(t, 1, tc.annotations, 200)
-			if got.code != 125 || got.out != "" {
+			if got.code != 125 || got.out != "working\n" {
 				t.Errorf("cancelled job, got %+v", got)
 			}
 			contains(t, got.err, "no result")
@@ -194,4 +192,36 @@ func TestRunnerHelp(t *testing.T) {
 	contains(t, got.out, "--capacity", "fargate-spot", "spot (EC2 Spot", "Docker", "fargate (Fargate On-Demand",
 		"ondemand (EC2 On-Demand", "--cpu", "2, 4, 8 or 16", "4 vCPUs", "--arch", "x64", "arm64",
 		"--timeout <minutes>", "1 to 110", "110 minutes", "timed out", "exit 124")
+}
+
+func TestRemoteCancellationKeepsPartialOutput(t *testing.T) {
+	got := runCancelledJob(t, 1, `[
+		{"annotation_level":"failure","message":"The run was canceled by example."},
+		{"annotation_level":"failure","message":"The operation was canceled."}]`, 200)
+	if got.code != 130 || got.out != "working\n" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "cancelled", "130")
+	excludes(t, got.err, "timed out", "no result", "exit 130")
+}
+
+func TestCheckoutTimeoutIsUnstarted(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/24/jobs") && a.clock.Now().Sub(a.start) >= 12*time.Second {
+			return response(200, `{"jobs":[{"id":56,"status":"completed","conclusion":"cancelled","steps":[
+				{"name":"Run actions/checkout@v4","number":2,"conclusion":"cancelled"},
+				{"name":"offload","number":3,"conclusion":"skipped"}]}]}`), nil
+		}
+		if strings.HasSuffix(req.URL.Path, "/annotations") {
+			return response(200, timeoutAnnotations), nil
+		}
+		return a.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, a.clock, "--timeout", "1", "--", "true")
+	if got.code != 125 || got.out != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "no result", "checkout timed out", "did not start")
 }

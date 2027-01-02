@@ -146,7 +146,7 @@ func (a *actions) RoundTrip(req *http.Request) (*http.Response, error) {
 			{"number":3,"name":"offload","status":%q,"conclusion":%q}]}]}`,
 			a.start.Add(5*time.Second).Format(time.RFC3339), status, conclusion, status, conclusion)), nil
 	case "/check-runs/56/annotations":
-		return response(200, fmt.Sprintf(`[{"message":"warning: Process completed with exit code 9."},{"message":"Process completed with exit code %d."}]`, a.exit)), nil
+		return response(200, fmt.Sprintf(`[{"annotation_level":"warning","message":"Process completed with exit code 9."},{"annotation_level":"failure","message":"Process completed with exit code %d."}]`, a.exit)), nil
 	case "/actions/jobs/56/steps/3/logs":
 		if status != "completed" {
 			t.Error("read output before completion")
@@ -683,4 +683,39 @@ func TestIgnoredOnlyWorkingDirectoryExistsOnRunner(t *testing.T) {
 		}
 	}
 	t.Fatal("no command step")
+}
+
+func TestFailedCommandChecksAllFailureAnnotations(t *testing.T) {
+	const note = `{"annotation_level":"failure","message":"Process completed with exit code 7."}`
+	for _, tc := range []struct {
+		name, lastPage string
+		code           int
+	}{
+		{"second page", "[" + note + "]", 7},
+		{"missing", "[]", 125},
+		{"ambiguous", "[" + note + `,{"annotation_level":"failure","message":"Process completed with exit code 8."}]`, 125},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			a.exit = 7
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/annotations") {
+					if req.URL.Query().Get("page") == "2" {
+						return response(200, tc.lastPage), nil
+					}
+					warnings := strings.Repeat(`{"annotation_level":"warning","message":"Process completed with exit code 9."},`, 100)
+					return response(200, "["+strings.TrimSuffix(warnings, ",")+"]"), nil
+				}
+				return a.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "sh", "-c", "exit 7")
+			if got.code != tc.code || got.out != "Process completed with exit code 3.\nstderr\n" {
+				t.Fatalf("got %+v", got)
+			}
+			if tc.code == 125 {
+				contains(t, got.err, "no result", "exit code", "annotation")
+			}
+		})
+	}
 }

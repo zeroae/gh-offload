@@ -108,68 +108,70 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 
 var errTimedOut = errors.New("timed out")
 
+var errRemoteCancel = errors.New("cancelled on GitHub")
+var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by [a-zA-Z0-9-]+\.?$`)
+
 func (f *follower) result(p job) (int, error) {
+	var command jobStep
 	for _, s := range p.Steps {
-		if s.Name != "offload" {
-			if s.Conclusion == "failure" {
-				if s.Name == "submodules" {
-					if err := f.printStepLog(f.stderr, p.ID, s); err != nil {
-						fmt.Fprintln(f.stderr, "  cannot show Git's error:", err)
-					}
-				}
-				return 125, fmt.Errorf("command did not start because %s failed", s.Name)
-			}
-			continue
-		}
-		// GitHub can mark both the job and step cancelled for a timeout.
-		// Only the job's time limit annotation distinguishes it from Ctrl-C.
-		timedOut := p.Conclusion == "timed_out"
-		if p.Conclusion == "cancelled" && s.Conclusion == "cancelled" {
-			var err error
-			timedOut, err = f.exceededTimeLimit(p.ID)
-			if err != nil {
-				return 125, err
-			}
-		}
-		if s.Conclusion == "skipped" || !timedOut && s.Conclusion != "success" && s.Conclusion != "failure" {
+		if s.Name == "offload" {
+			command = s
 			break
 		}
-		err := f.printStepLog(f.stdout, p.ID, s)
-		if timedOut {
-			if err != nil {
-				fmt.Fprintln(f.stderr, " ", err)
+		if s.Conclusion == "failure" {
+			if s.Name == "submodules" {
+				if err := f.printStepLog(f.stderr, p.ID, s); err != nil {
+					fmt.Fprintln(f.stderr, "  cannot show Git's error:", err)
+				}
 			}
-			return 124, errTimedOut
+			return 125, fmt.Errorf("command did not start because %s failed", s.Name)
 		}
-		if err != nil {
+	}
+	if command.Conclusion == "success" || command.Conclusion == "failure" {
+		if err := f.printStepLog(f.stdout, p.ID, command); err != nil {
 			return 125, err
 		}
-		if s.Conclusion == "success" {
+		if command.Conclusion == "success" {
 			return 0, nil
 		}
 		return f.exitCode(p.ID)
 	}
+	// A cancelled step alone identifies neither a timeout nor a person.
+	started := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
+	if started {
+		if err := f.printStepLog(f.stdout, p.ID, command); err != nil {
+			fmt.Fprintln(f.stderr, " ", err)
+		}
+	}
+	timedOut := p.Conclusion == "timed_out" || command.Conclusion == "timed_out"
+	if !timedOut && (p.Conclusion == "cancelled" || started) {
+		notes, err := f.api.annotations(p.ID)
+		if err != nil {
+			return 125, err
+		}
+		cancelled := false
+		for _, note := range notes {
+			if note.Level != "failure" {
+				continue
+			}
+			if duration, ok := strings.CutPrefix(note.Message, "The job has exceeded the maximum execution time of "); ok {
+				if limit, err := time.ParseDuration(duration); err == nil && limit == f.limit {
+					timedOut = true
+				}
+			}
+			cancelled = cancelled || userCancel.MatchString(note.Message)
+		}
+		if cancelled && !timedOut {
+			return 130, errRemoteCancel
+		}
+	}
+	if timedOut {
+		if !started {
+			return 125, fmt.Errorf("command did not start because checkout timed out")
+		}
+		return 124, errTimedOut
+	}
 	return 125, fmt.Errorf("command did not finish")
-}
-
-func (f *follower) exceededTimeLimit(id int64) (bool, error) {
-	var notes []struct {
-		Level   string `json:"annotation_level"`
-		Message string
-	}
-	if err := f.api.get(fmt.Sprintf("check-runs/%d/annotations", id), &notes); err != nil {
-		return false, err
-	}
-	for _, note := range notes {
-		duration, ok := strings.CutPrefix(note.Message, "The job has exceeded the maximum execution time of ")
-		if !ok || note.Level != "failure" {
-			continue
-		}
-		if limit, err := time.ParseDuration(duration); err == nil && limit == f.limit {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
@@ -186,18 +188,26 @@ var exitMessage = regexp.MustCompile(`^Process completed with exit code ([0-9]+)
 // A log can contain anything the program printed. Only the check run's
 // annotation decides the exit code.
 func (f *follower) exitCode(id int64) (int, error) {
-	var notes []struct{ Message string }
-	if err := f.api.get(fmt.Sprintf("check-runs/%d/annotations", id), &notes); err != nil {
-		return 125, err
+	notes, err := f.api.annotations(id)
+	if err != nil {
+		return 125, fmt.Errorf("cannot read exit code annotations: %w", err)
 	}
+	code := 0
 	for _, note := range notes {
-		if match := exitMessage.FindStringSubmatch(note.Message); match != nil {
-			if code, err := strconv.ParseUint(match[1], 10, 8); err == nil && code > 0 {
-				return int(code), nil
-			}
+		match := exitMessage.FindStringSubmatch(note.Message)
+		if note.Level != "failure" || match == nil {
+			continue
 		}
+		value, err := strconv.ParseUint(match[1], 10, 8)
+		if err != nil || value == 0 || code != 0 && int(value) != code {
+			return 125, fmt.Errorf("GitHub's failure annotations have invalid or conflicting exit codes")
+		}
+		code = int(value)
 	}
-	return 125, fmt.Errorf("GitHub reported failure without an exit code")
+	if code == 0 {
+		return 125, fmt.Errorf("GitHub reported failure without an exit code annotation")
+	}
+	return code, nil
 }
 
 // The runner prefixes the first timestamp of each 2 MiB block with a BOM.

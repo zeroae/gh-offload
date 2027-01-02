@@ -64,6 +64,8 @@ gh offload --cpu 8 --arch x64 --timeout 25 -- go test ./...
 ```
 
 The job limit includes checkout. It defaults to 110 minutes. Set
-`--timeout` to a whole number from 1 to 110 to change it. A timeout
-returns 124 and the last line on stderr says `timed out`. If the command
-itself returns 124 or 125, that line says `exit 124` or `exit 125`.
+`--timeout` to a whole number from 1 to 110 to change it. If checkout
+times out before the command starts, the result is 125. If the limit cuts
+the command short, the result is 124 and the last line says `timed out`.
+If the command itself returns 124 or 125, that line says `exit 124` or
+`exit 125`.

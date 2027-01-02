@@ -25,8 +25,7 @@ func (api *github) rejectedWorkflow(suite int64) error {
 	for _, check := range checks.Runs {
 		message := check.Output.Summary
 		if check.Output.Annotations > 0 {
-			var notes []struct{ Message string }
-			if api.get(fmt.Sprintf("check-runs/%d/annotations", check.ID), &notes) == nil && len(notes) > 0 {
+			if notes, err := api.annotations(check.ID); err == nil && len(notes) > 0 {
 				message = notes[0].Message
 			}
 		}

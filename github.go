@@ -185,6 +185,26 @@ func (api *github) jobs(id int64) ([]job, error) {
 	return page.Jobs, err
 }
 
+type annotation struct {
+	Level   string `json:"annotation_level"`
+	Message string
+}
+
+func (api *github) annotations(id int64) ([]annotation, error) {
+	var all []annotation
+	for page := 1; ; page++ {
+		var notes []annotation
+		path := fmt.Sprintf("check-runs/%d/annotations?per_page=100&page=%d", id, page)
+		if err := api.get(path, &notes); err != nil {
+			return nil, err
+		}
+		all = append(all, notes...)
+		if len(notes) < 100 {
+			return all, nil
+		}
+	}
+}
+
 // Only log downloads redirect, to a signed storage URL. Keep it out of
 // diagnostics and leave the redirect policy for repository checks intact.
 func (api *github) stepLog(jobID int64, number int, clock clock) (io.ReadCloser, error) {

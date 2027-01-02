@@ -104,6 +104,10 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	if ctx.Err() != nil {
 		return f.cancel(id, sha)
 	}
+	if err == errRemoteCancel {
+		fmt.Fprintf(stderr, "offload %s: cancelled on GitHub (130)\n", id)
+		return code
+	}
 	if err == errTimedOut {
 		fmt.Fprintf(stderr, "offload %s: timed out (%dm limit, %d)\n", id, o.timeout, code)
 		return code
@@ -265,6 +269,8 @@ Closing the terminal or hitting a local time limit leaves the Offload running.
 Returns the command's exit code, including 0 on success. A refusal, failed
 checkout or other case with no result returns 125. If the command itself
 exits 125, the last line on stderr says "exit 125" instead of "no result".
-A job that reaches its limit returns 124 and the last line says "timed out".
+A checkout timeout gives 125. A command cut short by the limit returns 124
+and the last line says "timed out". Cancellation by a person on GitHub
+returns 130. An unexplained interruption gives 125.
 If the command itself exits 124, the last line says "exit 124".
 `
