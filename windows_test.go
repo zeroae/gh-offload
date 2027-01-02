@@ -116,6 +116,37 @@ func TestRunnerDrainsOutputWithoutWaitingForAnInheritedPipe(t *testing.T) {
 	}
 }
 
+func TestRunnerCountsCRLFAndBareCRAcrossWindows(t *testing.T) {
+	steps := pushedSteps(t, "true")
+	raw, err := shellStep(t, t.TempDir(), steps[1].Run+`
+printf 'one\rtwo\r\nthree\rfour\r' > "$d/log"
+bash "$d/show-window" 0
+printf '\nfive\r' >> "$d/log"
+touch "$d/done"
+`+steps[len(steps)-1].Run).CombinedOutput()
+	// The runner reads CRLF, CR and LF as single line endings.
+	records := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(raw))
+	if err != nil || !strings.Contains(records, "\none\ntwo\nthree\n::") ||
+		!strings.Contains(records, "\noffload-from 3\n") || !strings.Contains(records, "\nfour\nfive\n::") || strings.Contains(records, "no-newline") {
+		t.Fatalf("replay %q (%v)", raw, err)
+	}
+}
+
+func TestRunnerKeepsNULAtWindowBoundaries(t *testing.T) {
+	steps := pushedSteps(t, "true")
+	dir := t.TempDir()
+	// Close a timed window immediately, then let rest finish the record.
+	raw, err := shellStep(t, dir, steps[1].Run+`
+printf 'a\0' > "$d/log"
+bash "$d/show-window" 0
+printf 'b\0' >> "$d/log"
+touch "$d/done"
+`+steps[len(steps)-1].Run).CombinedOutput()
+	if err != nil || !bytes.Contains(raw, []byte("\na\x00b\x00\n::")) || !bytes.HasSuffix(raw, []byte("::no-newline\n")) {
+		t.Fatalf("replay %q (%v)", raw, err)
+	}
+}
+
 func TestRunnerShowsWholeLinesAcrossWindowsAndKeepsCommandExit(t *testing.T) {
 	// Hold the command open across the first window. Acknowledge a line
 	// while the window is still open, so end-only replay would fail.

@@ -2,13 +2,16 @@
 # Show complete lines as they arrive, keeping the byte offset for the
 # next window. Check for completion before measuring the last write.
 set -e
+export LC_ALL=C
 d=$RUNNER_TEMP/offload
 until=$((SECONDS + $1))
 from=$(cat "$d/pos")
 # A cancellation can stop cat before we save its new offset. Let the
 # follower align this last window with output it may already have seen.
 if [ "$2" = rest ]; then
-  echo "offload-from $(head -c "$from" "$d/log" | wc -l)"
+  # The runner reads CRLF, CR and LF as single record separators.
+  records=$(head -c "$from" "$d/log" | tr '\000' x | awk '{ sub(/\r$/, ""); n += 1 + gsub(/\r/, "") } END { print n+0 }')
+  echo "offload-from $records"
 fi
 token=offload-$RANDOM$RANDOM$RANDOM
 suffix=
@@ -22,13 +25,15 @@ while :; do
   size=$(wc -c < "$d/log")
   if [ "$size" -gt "$from" ]; then
     tail -c +$((from + 1)) "$d/log" | head -c $((size - from)) > "$d/chunk"
-    if [ -n "$(tail -c 1 "$d/chunk")" ]; then
+    last=$(tail -c 1 "$d/chunk" | tr '\000' x)
+    if [ -n "$last" ]; then
       if "$done"; then
         # The resume marker needs its own line. Tell the follower to
         # remove just the newline added here.
-        suffix=no-newline
+        if [ "$last" != $'\r' ]; then suffix=no-newline; fi
       else
-        partial=$(tail -n 1 "$d/chunk" | wc -c)
+        # Hold a trailing CR until we know whether an LF follows.
+        partial=$(tr '\r' '\n' < "$d/chunk" | tail -n 1 | wc -c)
         size=$((size - partial))
       fi
     fi
@@ -50,7 +55,7 @@ while :; do
 done
 echo "::$token::$suffix"
 if [ -s "$d/lines" ]; then
-  line=$(tail -n 1 "$d/lines" | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037' | cut -c 1-200)
+  line=$(tr -d '\000' < "$d/lines" | sed $'s/\r$//' | tr '\r' '\n' | tail -n 1 | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037' | cut -c 1-200)
   echo "OFFLOAD_LINE=$line" >> "$GITHUB_ENV"
 fi
 if "$done"; then echo 'OFFLOAD_DONE=1' >> "$GITHUB_ENV"; fi
