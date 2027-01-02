@@ -557,3 +557,37 @@ func TestSlowJobsReadAfterQueueEndsBeforeTwoMinutes(t *testing.T) {
 		})
 	}
 }
+
+func TestQueuedPieceWarnsDuringJobsRetryInRunningWorkflow(t *testing.T) {
+	r := newRepo(t)
+	q := &queuedRun{actions: newActions(r), wait: 4 * time.Minute}
+	var out, stderr bytes.Buffer
+	var resume time.Time
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		elapsed := q.clock.Now().Sub(q.start)
+		if q.clock.Now().Before(resume) {
+			t.Fatal("polled before Retry-After elapsed")
+		}
+		if elapsed < 2*time.Minute {
+			excludes(t, stderr.String(), "Still waiting")
+		} else if !strings.Contains(stderr.String(), "Still waiting") {
+			t.Fatalf("no warning before retry at %s", elapsed)
+		}
+		if elapsed >= 117*time.Second && resume.IsZero() {
+			if strings.HasSuffix(req.URL.Path, "/runs/24") {
+				return response(200, `{"id":24,"status":"in_progress"}`), nil
+			}
+			if strings.HasSuffix(req.URL.Path, "/24/jobs") {
+				resume = q.clock.Now().Add(90 * time.Second)
+				res := response(429, "")
+				res.Header = http.Header{"Retry-After": {"90"}}
+				return res, nil
+			}
+		}
+		return q.RoundTrip(req)
+	})
+	code := run([]string{"--", "true"}, r.dir, &out, &stderr, transport, q.clock)
+	if resume.IsZero() || code != 0 || out.String() != "hello\n" || strings.Count(stderr.String(), "Still waiting") != 1 {
+		t.Fatalf("exit %d, output %q, stderr %q", code, out.String(), stderr.String())
+	}
+}

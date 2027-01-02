@@ -42,6 +42,7 @@ type github struct {
 	ctx        context.Context
 	clock      clock
 	deadline   time.Time
+	waitOnly   bool // Apply the deadline to retry waits, not the request itself.
 	onDeadline func()
 	retryAt    *time.Time // Shared across discovery, history and polling.
 	client     *http.Client
@@ -244,7 +245,7 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 	backoff, missing := time.Second, 0
 	for {
 		bounded := *client
-		if !api.deadline.IsZero() {
+		if !api.deadline.IsZero() && !api.waitOnly {
 			remaining := api.deadline.Sub(api.clock.Now())
 			if remaining > 0 {
 				bounded.Timeout = min(remaining, bounded.Timeout)

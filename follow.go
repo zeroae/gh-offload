@@ -94,12 +94,14 @@ func (f *follower) follow(sha string) (int, error) {
 		done := run.Status == "completed"
 		f.completed = done
 		if !started || done {
-			// Check the Piece before warning during a slow jobs read.
-			// A still-queued Piece re-arms the warning below.
-			if done || run.Status == "in_progress" {
+			if done {
 				poll.deadline = time.Time{}
 			}
+			// Let a running workflow report the Piece's actual start
+			// before warning, but still warn during a retry wait.
+			poll.waitOnly = run.Status == "in_progress"
 			pieces, err := poll.jobs(run.ID)
+			poll.waitOnly = false
 			if err != nil {
 				return 125, err
 			}
@@ -137,7 +139,6 @@ func (f *follower) follow(sha string) (int, error) {
 			delay = 3 * time.Second
 		}
 		if !started && !warned {
-			poll.deadline = warnAt
 			// Leave time to inspect 30 other runs, then poll with
 			// three seconds to spare and again in the last second.
 			remaining := poll.deadline.Sub(f.clock.Now())
