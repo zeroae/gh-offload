@@ -715,6 +715,7 @@ func TestFailedCommandChecksAllFailureAnnotations(t *testing.T) {
 		code           int
 	}{
 		{"second page", "[" + note + "]", 7},
+		{"failed window", `[{"annotation_level":"failure","message":"Process completed with exit code 1."}]`, 125},
 		{"missing", "[]", 125},
 		{"wait diagnostic", `[{"annotation_level":"failure","message":"Background step failed with exit code 1."}]`, 125},
 		{"ambiguous", "[" + note + `,{"annotation_level":"failure","message":"Process completed with exit code 8."}]`, 125},
@@ -725,6 +726,9 @@ func TestFailedCommandChecksAllFailureAnnotations(t *testing.T) {
 				{2 * time.Second, windowBody(stamp + "Process completed with exit code 3.\n" + stamp + "stderr\n")},
 			}}
 			a.exit = 7
+			if tc.name == "failed window" {
+				a.lastWindowConclusion = "failure"
+			}
 			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 				if strings.HasSuffix(req.URL.Path, "/annotations") {
 					if req.URL.Query().Get("page") == "2" {

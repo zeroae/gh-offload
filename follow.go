@@ -202,7 +202,7 @@ var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by @?[a-zA-Z0-9
 func (f *follower) result(p job) (int, error) {
 	var command jobStep
 	for _, s := range p.Steps {
-		if f.commandNumber != 0 && s.Number > f.commandNumber {
+		if s.Number > f.commandNumber {
 			break
 		}
 		if s.Number == f.commandNumber && s.Name == "offload" {
@@ -226,6 +226,14 @@ func (f *follower) result(p job) (int, error) {
 	case "success":
 		return 0, nil
 	case "failure":
+		// Annotations belong to the job. Wait propagates the command's
+		// failure, but a replay shell can report its own exit code.
+		for _, s := range p.Steps {
+			offset := s.Number - command.Number
+			if s.Conclusion == "failure" && (offset > 0 && offset <= windowCount || offset == restOffset) {
+				return 125, fmt.Errorf("a failed output window makes the command's exit code annotation ambiguous")
+			}
+		}
 		return f.exitCode(p.ID)
 	}
 	started := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"

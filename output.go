@@ -42,16 +42,9 @@ func (f *follower) showWindows(p job) error {
 	}
 	var command, rest jobStep
 	for _, s := range p.Steps {
-		if f.commandNumber == 0 {
-			switch s.Name {
-			case "prepare output":
-				f.commandNumber = s.Number + 1
-			case "offload":
-				f.commandNumber = s.Number
-			default:
-				continue
-			}
-			f.lastWindow = f.commandNumber
+		// Before windows, the command could immediately follow checkout.
+		if s.Number == 3 && s.Name == "offload" {
+			f.commandNumber, f.lastWindow = s.Number, s.Number
 		}
 		if s.Number == f.commandNumber && s.Name == "offload" {
 			command = s

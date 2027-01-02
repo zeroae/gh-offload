@@ -152,7 +152,7 @@ func TestMissingWindowMetadataHoldsLaterOutput(t *testing.T) {
 func interruptedPiece(t *testing.T, command, rest, annotations string) result {
 	t.Helper()
 	r := newRepo(t)
-	w := &windowRun{actions: newActions(r), cancelled: true, rest: rest}
+	w := &windowRun{actions: newActions(r), cancelled: true, rest: rest, lastWindowConclusion: "cancelled"}
 	for range 4 {
 		w.windows = append(w.windows, windowLog{10 * time.Second, windowBody("")})
 	}
@@ -392,7 +392,8 @@ func TestMissingCommandMetadataCannotTurnAWindowNamedOffloadIntoSuccess(t *testi
 		{10 * time.Second, windowBody(stamp + "second\n")},
 	}}
 	w.exit = 7
-	w.omit = func(number int) bool { return number == 4 && w.clock.Now().Sub(w.start) >= 25*time.Second }
+	// Even the first poll lacks both the preparation and command steps.
+	w.omit = func(number int) bool { return number == 4 }
 	got := invoke(r.dir, w, w.clock, "--", "./test")
 	if got.code != 125 || got.out != "first\nsecond\n" {
 		t.Fatalf("got %+v", got)

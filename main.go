@@ -92,6 +92,7 @@ func run(args []string, dir string, stdout, stderr io.Writer, transport http.Rou
 	}
 	f := follower{
 		api: api, clock: clock, started: started, pushed: pushed,
+		commandNumber: snap.commandNumber, lastWindow: snap.commandNumber,
 		limit: time.Duration(o.timeout) * time.Minute, stdout: stdout, stderr: stderr,
 	}
 	code, err := f.follow(sha)

@@ -40,7 +40,7 @@ func architecture() string {
 	return runtime.GOARCH
 }
 
-func (o options) workflow(dir string, createDir bool, modules []submodule) ([]byte, []string, error) {
+func (o options) workflow(dir string, createDir bool, modules []submodule) ([]byte, int, []string, error) {
 	var problems []string
 	checkUTF8 := func(input, value string) {
 		if !utf8.ValidString(value) {
@@ -72,7 +72,7 @@ func (o options) workflow(dir string, createDir bool, modules []submodule) ([]by
 		steps = append(steps, step{Name: "submodules", Run: literal(script)})
 	}
 	if len(problems) > 0 {
-		return nil, problems, nil
+		return nil, 0, problems, nil
 	}
 	if createDir {
 		steps = append(steps, step{Name: "working directory", Run: literal("mkdir -p -- " + quote(dir))})
@@ -81,6 +81,8 @@ func (o options) workflow(dir string, createDir bool, modules []submodule) ([]by
 		step{Name: "prepare output", ID: "prepare", Run: prepareOutput},
 		step{Name: "offload", ID: "command", Background: true, Run: literal(captureOutput(o.command)), Dir: literal(dir), Env: env},
 	)
+	// The runner numbers steps starting with "Set up job" at 1.
+	commandNumber := len(steps) + 1
 	steps = append(steps, outputWindows()...)
 	job := map[string]any{
 		"runs-on": []string{"self-hosted", "ci-" + o.capacity, "ci-cpu-" + o.cpu, o.arch,
@@ -103,7 +105,7 @@ func (o options) workflow(dir string, createDir bool, modules []submodule) ([]by
 			problems = append(problems, workflowPath+" has a run block over 21,000 characters ("+s.Name+"). Shorten it or run a script from the repository.")
 		}
 	}
-	return data, problems, err
+	return data, commandNumber, problems, err
 }
 
 //go:embed show-window

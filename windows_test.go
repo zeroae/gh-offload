@@ -236,10 +236,11 @@ exit 7`)
 // The first step after the command is number 5, even when its name changes.
 type windowRun struct {
 	*actions
-	windows   []windowLog
-	rest      string
-	omit      func(int) bool
-	cancelled bool
+	windows              []windowLog
+	rest                 string
+	omit                 func(int) bool
+	cancelled            bool
+	lastWindowConclusion string
 }
 
 type windowLog struct {
@@ -289,11 +290,11 @@ func (w *windowRun) RoundTrip(req *http.Request) (*http.Response, error) {
 				add(5+i, "Output", "in_progress", "")
 				break
 			}
-			if w.cancelled && i == len(w.windows)-1 {
-				add(5+i, "offload", "completed", "cancelled")
-			} else {
-				add(5+i, "offload", "completed", "success")
+			result := "success"
+			if i == len(w.windows)-1 && w.lastWindowConclusion != "" {
+				result = w.lastWindowConclusion
 			}
+			add(5+i, "offload", "completed", result)
 		}
 		if status == "completed" {
 			for i := len(w.windows); i < 124; i++ {
