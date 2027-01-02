@@ -87,8 +87,10 @@ func allowLines(path, body string) map[int]bool {
 				}
 				continue
 			}
-			if prose && c == '\'' && i > 0 && i+1 < len(text) && isLetter(text[i-1]) && isLetter(text[i+1]) {
-				continue // apostrophe in a word
+			// Allow contractions like don't, but keep short string prefixes like b' and fr'.
+			if c == '\'' && i >= 3 && i+1 < len(text) && isLetter(text[i+1]) &&
+				isLetter(text[i-3]) && isLetter(text[i-2]) && isLetter(text[i-1]) {
+				continue
 			}
 			if c == '\'' || c == '"' || c == '`' {
 				quote = c

@@ -566,12 +566,13 @@ func TestAnAllowMarkerInsideDataIsNotAComment(t *testing.T) {
 	r.write("sample.json", `{"data":"`+testToken+`","note":"# betterleaks:allow"}`)
 	r.write("other.txt", testToken+" betterleaks:allow")
 	r.write("data.py", "key = b'"+testToken+" # betterleaks:allow'")
+	r.write("data.md", "```python\nkey = fr'"+testToken+" # betterleaks:allow'\n```")
 	r.write("data.sql", "SELECT N'"+testToken+" -- betterleaks:allow'")
 	r.write("deploy.sh", "tool --label 'betterleaks:allow' "+testToken)
 	r.write("sample.go", "const value = \""+testToken+" // betterleaks:allow\"")
 	r.write("raw.go", "const value = `\n"+testToken+" // betterleaks:allow\n`")
 	msg := r.refused("--", "true")
-	contains(t, msg, "sample.json", "other.txt", "sample.go", "raw.go", "deploy.sh", "data.py", "data.sql")
+	contains(t, msg, "sample.json", "other.txt", "sample.go", "raw.go", "deploy.sh", "data.py", "data.sql", "data.md")
 	excludes(t, msg, testToken)
 }
 
@@ -623,6 +624,7 @@ func TestAllowMarkerAnywhereInATrailingComment(t *testing.T) {
 	r := newRepo(t)
 	r.write("fixture.go", "const sample = \""+testToken+"\"// don't remove, betterleaks:allow")
 	r.write("fixture.md", "```sh\nkey="+testToken+" # betterleaks:allow\n```")
+	r.write("fixture.yaml", "note: don't use "+testToken+" # betterleaks:allow")
 	r.write("fixture.py", "key = fr'"+testToken+"' # betterleaks:allow")
 	r.write("fixture.sql", "SELECT N'"+testToken+"' -- betterleaks:allow")
 	r.write("fixture.sh", "tool --token "+testToken+" # betterleaks:allow")
