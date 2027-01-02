@@ -40,6 +40,8 @@ func TestMissingRunTimesOutTwoMinutesAfterPush(t *testing.T) {
 				pushed = a.clock.Now()
 				ref := r.remote("for-each-ref", "--format=%(refname:short)", "refs/heads/offload/")
 				a.sha = r.remote("rev-parse", ref)
+				// Later successful listings supersede this temporary failure.
+				return nil, errGHAuth
 			}
 			if a.clock.Now().Sub(pushed) > 2*time.Minute {
 				t.Fatal("still searching after two minutes")
@@ -58,7 +60,92 @@ func TestMissingRunTimesOutTwoMinutesAfterPush(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(got.err), "\n")
 	contains(t, lines[len(lines)-1], "no result", "no matching run", "2 minutes", "Actions", "disabled", "limit")
-	excludes(t, got.err, "Ctrl-C", "started after")
+	excludes(t, got.err, "Ctrl-C", "started after", "gh auth status")
+}
+
+func TestDiscoveryReportsSustainedAccessFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		err           error
+		status        int
+		cause, remedy string
+	}{
+		{"sign-in", fmt.Errorf("raw detail: %w", errGHAuth), 0, "credentials", "gh auth status"},
+		{"network", fmt.Errorf("raw detail"), 0, "network", "Check the network connection"},
+		{"unavailable", nil, 503, "HTTP 503", "try again"},
+		{"rate limit", nil, 429, "rate limit", "reset"},
+		{"quota exhausted", nil, 403, "rate limit", "reset"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/actions/runs") {
+					if tt.err != nil {
+						return nil, tt.err
+					}
+					res := response(tt.status, "raw detail")
+					if tt.status == 403 {
+						res.Header = make(http.Header)
+						res.Header.Set("X-RateLimit-Remaining", "0")
+						res.Header.Set("X-RateLimit-Reset", fmt.Sprint(a.start.Add(2*time.Minute).Unix()))
+					}
+					return res, nil
+				}
+				return a.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "true")
+			if elapsed := a.clock.Now().Sub(a.start); elapsed != 2*time.Minute || got.code != 125 || got.out != "" {
+				t.Fatalf("after %s, got %+v", elapsed, got)
+			}
+			if r.remote("for-each-ref", "refs/heads/offload/") == "" {
+				t.Fatal("expected the branch to remain while the run's outcome is unknown")
+			}
+			lines := strings.Split(strings.TrimSpace(got.err), "\n")
+			contains(t, lines[len(lines)-1], "no result", tt.cause, tt.remedy)
+			excludes(t, got.err, "raw detail", "actions/runs", "no matching run", "Actions may be disabled")
+		})
+	}
+}
+
+func TestDiscoveryReportsDeniedAccess(t *testing.T) {
+	for _, status := range []int{401, 403} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(req.URL.Path, "/actions/runs") {
+					return response(status, "raw detail"), nil
+				}
+				return a.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "true")
+			if got.code != 125 || got.out != "" || !a.clock.Now().Equal(a.start) {
+				t.Fatalf("after %s, got %+v", a.clock.Now().Sub(a.start), got)
+			}
+			contains(t, got.err, "no result", fmt.Sprintf("HTTP %d", status), "gh auth status", "access")
+			excludes(t, got.err, "raw detail", "actions/runs", "rate limit", "no matching run")
+		})
+	}
+}
+
+func TestUnreadableRunListDoesNotExposeResponseDetails(t *testing.T) {
+	for _, body := range []string{`{"workflow_runs":[{"id":"raw detail"}]}`, `{}`} {
+		r := newRepo(t)
+		a := newActions(r)
+		transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/actions/runs") {
+				return response(200, body), nil
+			}
+			return a.RoundTrip(req)
+		})
+		got := invoke(r.dir, transport, a.clock, "--", "true")
+		if got.code != 125 || got.out != "" || a.clock.Now().Sub(a.start) > 2*time.Minute {
+			t.Fatalf("after %s, got %+v", a.clock.Now().Sub(a.start), got)
+		}
+		contains(t, got.err, "no result", "GitHub", "Check")
+		excludes(t, got.err, "raw detail", "actions/runs", "unmarshal", "no matching run")
+	}
 }
 
 func TestWorkflowWithNoJobsReportsRejection(t *testing.T) {
@@ -396,10 +483,11 @@ func TestDiscoveryRetryCannotExtendTwoMinuteDeadline(t *testing.T) {
 		return a.RoundTrip(req)
 	})
 	got := invoke(r.dir, transport, a.clock, "--", "true")
-	if got.code != 125 || a.clock.Now().Sub(a.start) != 2*time.Minute {
+	if got.code != 125 || got.out != "" || a.clock.Now().Sub(a.start) != 2*time.Minute {
 		t.Fatalf("at %s: %+v", a.clock.Now().Sub(a.start), got)
 	}
-	contains(t, got.err, "no matching run")
+	contains(t, got.err, "no matching run", "rate limit", "reset")
+	excludes(t, got.err, "actions/runs", "Actions may be disabled")
 }
 
 func TestLongQueueRespectsWarningAndRequestBudget(t *testing.T) {

@@ -16,6 +16,14 @@ import (
 )
 
 var errGHAuth = errors.New("cannot get GitHub credentials. Check gh auth status")
+var errNetwork = errors.New("network error")
+
+type githubStatus struct {
+	code        int
+	rateLimited bool
+}
+
+func (s githubStatus) Error() string { return fmt.Sprintf("HTTP %d", s.code) }
 
 // The CLI owns the credential. Scripted transports never need a token.
 type ghTransport struct{}
@@ -269,13 +277,14 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 				}
 			} else {
 				status := res.StatusCode
-				err = fmt.Errorf("HTTP %d", status)
+				failure := githubStatus{code: status}
 				switch {
 				case target == nil && status == http.StatusNotFound:
 					// Storage may lag completion for a few seconds.
 					missing++
 					delay, retry = 2*time.Second, missing < 15
 				case status == 429 || status == 403 && (res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0"):
+					failure.rateLimited = true
 					if seconds, _ := strconv.ParseInt(res.Header.Get("Retry-After"), 10, 32); seconds > 0 {
 						delay = max(delay, time.Duration(seconds)*time.Second)
 					}
@@ -287,13 +296,14 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 				case status < 500:
 					retry = false
 				}
+				err = failure
 			}
 			res.Body.Close()
 		} else if errors.Is(err, errGHAuth) {
 			err = errGHAuth
 			retry = path != "" // Fail fast only on the initial repository check.
 		} else {
-			err = fmt.Errorf("network error")
+			err = errNetwork
 		}
 		if res == nil || res.StatusCode != http.StatusNotFound {
 			backoff = min(2*backoff, 30*time.Second)
@@ -301,8 +311,11 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		if !retry || api.clock.Now().Add(delay).After(until) {
 			return nil, fmt.Errorf("cannot read %s: %w", label, err)
 		}
-		if err := api.wait(delay); err != nil {
-			return nil, err
+		if waitErr := api.wait(delay); waitErr != nil {
+			if waitErr == context.DeadlineExceeded {
+				return nil, err
+			}
+			return nil, waitErr
 		}
 	}
 }
@@ -315,7 +328,28 @@ type runPage struct {
 func (api *github) runs(number int) (runPage, error) {
 	var page runPage
 	err := api.get(fmt.Sprintf("actions/runs?per_page=100&page=%d", number), &page)
-	return page, err
+	if err == nil && page.Runs != nil {
+		return page, nil
+	}
+	// Only expose known causes. Read and decode errors may contain
+	// request paths or details from the response.
+	var status githubStatus
+	switch {
+	case errors.Is(err, errGHAuth):
+		return runPage{}, errGHAuth
+	case errors.Is(err, errNetwork):
+		return runPage{}, errors.New("cannot list GitHub runs. Check the network connection and try again")
+	case errors.As(err, &status):
+		if status.rateLimited {
+			return runPage{}, fmt.Errorf("GitHub API rate limit reached (%s). Wait for the limit to reset", status)
+		}
+		if status.code == 401 || status.code == 403 {
+			return runPage{}, fmt.Errorf("GitHub denied access to workflow runs (%s). Check gh auth status and Actions read permissions", status)
+		}
+		return runPage{}, fmt.Errorf("cannot list GitHub runs (%s). Check GitHub status and try again", status)
+	default:
+		return runPage{}, errors.New("cannot read GitHub's run list. Check the network connection and GitHub status")
+	}
 }
 
 func (api *github) jobs(id int64) ([]job, error) {

@@ -786,18 +786,23 @@ func TestTransientGitHubReadsKeepFollowingWithoutRepeatingOutput(t *testing.T) {
 }
 
 func TestTransientAuthFailureWhileFollowingKeepsResult(t *testing.T) {
-	r := newRepo(t)
-	a := newActions(r)
-	failed := false
-	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		if !failed && strings.HasSuffix(req.URL.Path, "/runs/24") {
-			failed = true
-			return nil, errGHAuth
-		}
-		return a.RoundTrip(req)
-	})
-	got := invoke(r.dir, transport, a.clock, "--", "echo", "hello")
-	if !failed || got.code != 0 || got.out != "hello\n" {
-		t.Fatalf("got %+v", got)
+	for _, path := range []string{"/actions/runs", "/runs/24"} {
+		t.Run(path, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			failed := false
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				if !failed && strings.HasSuffix(req.URL.Path, path) {
+					failed = true
+					return nil, errGHAuth
+				}
+				return a.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "echo", "hello")
+			if !failed || a.clock.Now().Sub(a.start) >= 2*time.Minute || got.code != 0 || got.out != "hello\n" {
+				t.Fatalf("got %+v", got)
+			}
+			excludes(t, got.err, "gh auth status", "no result")
+		})
 	}
 }
