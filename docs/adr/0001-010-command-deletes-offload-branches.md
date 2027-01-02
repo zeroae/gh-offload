@@ -20,4 +20,4 @@ An offload branch goes at once when every piece has passed, and 7 days after the
 - The deletion must name the commit that was checked (`git push --force-with-lease=<ref>:<commit>`), so that it can't remove a retry that was pushed in between.
 - `watch` and `list` must not need the branch: they find an offload's runs by the branch's name, which GitHub still lists after the deletion, until the repo's retention period ends.
 - `retry` after the deletion is refused with 125, and the advice to start a new offload. Bringing the branch back from the old run's commit was planned and dropped before it was built: 7 days are enough to retry.
-- Logs on the workstation are not cleaned up. They are small, and in a cache folder.
+- The same clean-up removes logs on the workstation that are older than 30 days.

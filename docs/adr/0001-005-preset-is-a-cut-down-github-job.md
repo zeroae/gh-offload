@@ -2,7 +2,7 @@
 
 Status: Proposed
 
-A preset in `.github/offload.yml` uses `runs-on`, `env`, `services`, `timeout-minutes`, `run` and `working-directory` with GitHub's spelling and meaning, so a block can be copied from the repo's CI. Only what GitHub has no fitting short form for has words of our own: `presets`, `setup`, `items`, `build`, `path` and `max-pieces`, which is not GitHub's `max-parallel` ([ADR-0001-007](0001-007-all-pieces-start-unless-a-limit-is-asked.md)). Any other key stops the command before the push, with its line and the keys that are allowed. A wrong runner label would otherwise wait for a runner that never comes, and a key that is left out without a word would run something else than the file says. The top of the file holds only `presets` and `setup`, the steps that every machine runs unless a preset has its own.
+A preset in `.github/offload.yml` uses `runs-on`, `env`, `services`, `timeout-minutes`, `run` and `working-directory` with GitHub's spelling and meaning, so a block can be copied from the repo's CI. Only what GitHub has no fitting short form for has words of our own: `presets`, `setup`, `items`, `build`, `path` and `max-pieces`, which is not GitHub's `max-parallel` ([ADR-0001-007](0001-007-all-pieces-start-unless-a-limit-is-asked.md)). Any other key stops the command before the push, with its line and the keys that are allowed. A wrong runner label would otherwise wait for a runner that never comes, and a key that is left out without a word would run something else than the file says. The top of the file holds `presets` and the repo's defaults, which are `runs-on`, `env`, `services` and `setup`. They hold for plain commands too. The nearest setting wins: a flag, then the preset, then the top of the file.
 
 Every piece of a preset gets the same machine and services. The command needs to know both to add the right labels, and expressions that choose them for each item can only be worked out on GitHub.
 
@@ -15,7 +15,7 @@ Every piece of a preset gets the same machine and services. The command needs to
 
 ## Consequences
 
-- There are no defaults for a whole repo, such as a `runs-on` at the top of the file. They were planned and dropped before they were built. Adding them later breaks no file.
+- A plain command reads the file too, so a fault in the file stops it as well.
 - An older version of the command refuses a file that uses a newer key. The message names the upgrade when a newer release exists, and otherwise only calls the key unknown ([ADR-0001-011](0001-011-old-major-version-refuses-to-start.md)).
 - `gh offload <name>` runs a preset, so a preset can't have the name of a subcommand. Each new subcommand may take a name that a repo already uses.
 - Two presets for one suite each run the shared build.
