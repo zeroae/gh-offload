@@ -326,7 +326,7 @@ func TestCommandLogMayAppearAfterCompletion(t *testing.T) {
 func TestOffloadSendsWorkingFilesAndLeavesLocalStateAlone(t *testing.T) {
 	r := newRepo(t)
 	r.write(".gitignore", "ignored\n")
-	for _, path := range []string{"skip", "assume", "both", "gone"} {
+	for _, path := range []string{"skip", "assume", "both", "gone", "deleted"} {
 		r.write(path, "base")
 	}
 	r.commit("on origin")
@@ -351,7 +351,10 @@ func TestOffloadSendsWorkingFilesAndLeavesLocalStateAlone(t *testing.T) {
 	if err := os.Remove(filepath.Join(r.dir, "gone")); err != nil {
 		t.Fatal(err)
 	}
-	r.git("update-index", "--skip-worktree", "skip")
+	r.git("update-index", "--skip-worktree", "skip", "deleted")
+	if err := os.Remove(filepath.Join(r.dir, "deleted")); err != nil {
+		t.Fatal(err)
+	}
 	r.git("update-index", "--assume-unchanged", "assume")
 	r.write("skip", testToken)
 	r.write("assume", testToken)
@@ -365,20 +368,20 @@ func TestOffloadSendsWorkingFilesAndLeavesLocalStateAlone(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 	r.checkUserState(before)
-	contains(t, got.err, "sent 7 files, 1 of them untracked")
+	contains(t, got.err, "sent 8 files, 1 of them untracked")
 	if strings.Count(got.err, "left out") != 1 {
 		t.Errorf("wanted one line naming omissions in %q", got.err)
 	}
 	for line := range strings.Lines(got.err) {
 		if strings.Contains(line, "left out") {
-			contains(t, line, "unborn", "nested/tree", "skip", "assume")
+			contains(t, line, "unborn", "nested/tree", "skip", "assume", "deleted")
 		}
 	}
 	if p := r.remote("show", "-s", "--format=%P", a.sha); p != parent {
 		t.Errorf("parent %s, want %s", p, parent)
 	}
 	paths := r.remote("ls-tree", "-r", "--name-only", a.sha)
-	if paths != ".github/workflows/gh-offload.yml\n.gitignore\nadded\nassume\nboth\nskip\nuntracked" {
+	if paths != ".github/workflows/gh-offload.yml\n.gitignore\nadded\nassume\nboth\ndeleted\nskip\nuntracked" {
 		t.Errorf("unexpected Snapshot files: %s", paths)
 	}
 	for path, want := range map[string]string{"both": "on disk", "added": "staged only", "untracked": "new", "assume": "base", "skip": "base"} {
@@ -600,17 +603,22 @@ func TestRefusalEndsWithNoResult(t *testing.T) {
 	contains(t, lines[len(lines)-1], "no result")
 }
 
-func TestRacyIndexEntryUsesTheWorkingFile(t *testing.T) {
-	r := newRepo(t)
+// Force Git to rely on the index timestamp for same-size edits.
+func (r *repo) racyTimestamp() func(string) {
 	r.git("config", "core.trustctime", "false")
 	r.git("config", "core.checkStat", "minimal")
-	r.write("limit", "1")
 	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
-	setTime := func(path string) {
+	return func(path string) {
 		if err := os.Chtimes(filepath.Join(r.dir, path), stamp, stamp); err != nil {
-			t.Fatal(err)
+			r.t.Fatal(err)
 		}
 	}
+}
+
+func TestRacyIndexEntryUsesTheWorkingFile(t *testing.T) {
+	r := newRepo(t)
+	setTime := r.racyTimestamp()
+	r.write("limit", "1")
 	setTime("limit")
 	r.git("clone", r.bare, "nested")
 	r.git("add", "limit", "nested")

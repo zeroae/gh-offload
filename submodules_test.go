@@ -323,13 +323,29 @@ func TestUnreadableSubmoduleCommitDoesNotHideOtherRefusals(t *testing.T) {
 func TestHiddenSubmoduleEditsCannotBeReproduced(t *testing.T) {
 	r := newRepo(t)
 	m := r.addModule("lib", "outer", newRepo(t))
+	setTime := m.racyTimestamp()
 	m.write("source", "base")
+	setTime("source")
 	m.write("other", "unchanged")
 	m.commit("base")
 	m.git("update-index", "--assume-unchanged", "source")
 	m.git("update-index", "--skip-worktree", "other")
-	m.write("source", "hidden edit")
+	setTime(strings.TrimSpace(m.git("rev-parse", "--path-format=relative", "--git-path", "index")))
+	m.write("source", "edit")
+	setTime("source")
 	before := m.userState()
 	contains(t, r.refused("--", "true"), "lib has edits", "stash")
 	m.checkUserState(before)
+}
+
+func TestHiddenSubmoduleDeletion(t *testing.T) {
+	r := newRepo(t)
+	m := r.addModule("lib", "outer", newRepo(t))
+	m.write("source", "base")
+	m.commit("base")
+	m.git("update-index", "--skip-worktree", "source")
+	if err := os.Remove(filepath.Join(m.dir, "source")); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, r.refused("--", "true"), "lib has edits", "stash")
 }

@@ -134,7 +134,7 @@ func (g gitRepo) stage(untracked map[string]bool, stamp time.Time, modules map[s
 	}
 	// A previously staged repository is a gitlink. A directory may
 	// also have become a separate repository after its files were staged.
-	tracked, err := g.git("ls-files", "--stage", "-v", "-z")
+	tracked, sparse, err := g.tracked()
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func (g gitRepo) stage(untracked map[string]bool, stamp time.Time, modules map[s
 		if !ok {
 			continue
 		}
-		if g.hiddenEditCandidate(meta, path) {
+		if g.hiddenEditCandidate(meta, path, sparse) {
 			hidden[path] = true
 		}
 		if strings.HasPrefix(meta[2:], "160000 ") && modules[path] == "" {
@@ -190,7 +190,7 @@ func (g gitRepo) stage(untracked map[string]bool, stamp time.Time, modules map[s
 	if len(hidden) > 0 {
 		// After staging, clear the flags only on our copy so Git can tell
 		// which of the hidden paths actually differ from the staged files.
-		if err := g.reveal(hidden); err != nil {
+		if err := g.reveal(hidden, stamp); err != nil {
 			return nil, err
 		}
 		diff, err := g.git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z")
@@ -224,8 +224,20 @@ func (g gitRepo) modulePaths() (map[string]string, error) {
 	return modules, nil
 }
 
-func (g gitRepo) hiddenEditCandidate(meta, path string) bool {
+func (g gitRepo) tracked() (string, bool, error) {
+	value, err := g.git("config", "--bool", "--default=false", "core.sparseCheckout")
+	if err != nil {
+		return "", false, err
+	}
+	files, err := g.git("ls-files", "--stage", "-v", "-z")
+	return files, value == "true", err
+}
+
+func (g gitRepo) hiddenEditCandidate(meta, path string, sparse bool) bool {
 	if meta[0] == 'S' || meta[0] == 's' {
+		if !sparse {
+			return true
+		}
 		// Absent skip-worktree entries are normal in a sparse checkout.
 		_, err := os.Lstat(filepath.Join(g.dir, path))
 		return !errors.Is(err, os.ErrNotExist)
@@ -234,12 +246,16 @@ func (g gitRepo) hiddenEditCandidate(meta, path string) bool {
 }
 
 // Only call on a private index.
-func (g gitRepo) reveal(hidden map[string]bool) error {
+func (g gitRepo) reveal(hidden map[string]bool, stamp time.Time) error {
 	names := strings.Join(slices.Sorted(maps.Keys(hidden)), "\x00") + "\x00"
 	for _, flag := range []string{"--no-skip-worktree", "--no-assume-unchanged"} {
 		if _, err := g.input(names, "update-index", flag, "-z", "--stdin"); err != nil {
 			return err
 		}
+	}
+	// update-index rewrites the timestamp used for racy stat checks.
+	if !stamp.IsZero() {
+		return os.Chtimes(g.index, stamp, stamp)
 	}
 	return nil
 }

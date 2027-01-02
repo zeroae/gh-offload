@@ -84,13 +84,13 @@ func (g gitRepo) checkSubmodules(prefix, base string) ([]submodule, []string) {
 }
 
 func (g gitRepo) moduleStatus() (string, error) {
-	tracked, err := g.git("ls-files", "-v", "-z")
+	tracked, sparse, err := g.tracked()
 	if err != nil {
 		return "", err
 	}
 	hidden := map[string]bool{}
 	for row := range strings.SplitSeq(tracked, "\x00") {
-		if meta, path, ok := strings.Cut(row, " "); ok && g.hiddenEditCandidate(meta, path) {
+		if meta, path, ok := strings.Cut(row, "\t"); ok && g.hiddenEditCandidate(meta, path, sparse) {
 			hidden[path] = true
 		}
 	}
@@ -100,10 +100,11 @@ func (g gitRepo) moduleStatus() (string, error) {
 			return "", err
 		}
 		defer os.RemoveAll(tmp)
-		if _, err := g.copyIndex(tmp); err != nil {
+		stamp, err := g.copyIndex(tmp)
+		if err != nil {
 			return "", err
 		}
-		if err := g.reveal(hidden); err != nil {
+		if err := g.reveal(hidden, stamp); err != nil {
 			return "", err
 		}
 	}
