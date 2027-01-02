@@ -628,3 +628,39 @@ func TestRemainderDoesNotWaitForPostJobCleanup(t *testing.T) {
 		t.Fatalf("got %d, stdout %q, stderr %q", code, out.String(), stderr.String())
 	}
 }
+
+func TestBrokenDownloadAtLiteralResumeStillNeedsRecovery(t *testing.T) {
+	for _, tail := range []string{"", "end\n"} {
+		t.Run("later="+strings.TrimSpace(tail), func(t *testing.T) {
+			r := newRepo(t)
+			w := &windowRun{actions: newActions(r), windows: []windowLog{{10 * time.Second, ""}}}
+			if tail != "" {
+				w.windows = append(w.windows, windowLog{10 * time.Second, windowAt(3, tail)})
+			}
+			const output = "one\n::***::\ntwo\n"
+			reads, fallback := 0, 0
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/steps/5/logs"):
+					reads++
+					if reads == 1 {
+						// The literal looks like the masked closing marker.
+						res := response(200, "offload-from 0\n::stop-commands::***\none\n::***::\ntw")
+						res.Body = io.NopCloser(io.MultiReader(res.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
+						return res, nil
+					}
+					return response(404, ""), nil
+				case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
+					fallback++
+					return response(200, output+tail), nil
+				}
+				return w.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, w.clock, "--", "./test")
+			if reads < 2 || reads > 6 || fallback != 1 || got.code != 0 || got.out != output+tail {
+				t.Fatalf("window reads %d, command reads %d, exit %d, output matches %t", reads, fallback, got.code, got.out == output+tail)
+			}
+			excludes(t, got.err, "output may be incomplete")
+		})
+	}
+}

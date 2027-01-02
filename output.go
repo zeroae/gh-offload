@@ -405,6 +405,7 @@ func (w outputWindow) replaySize() int {
 // If every attempt breaks, retain the longest prefix of whole lines.
 func (f *follower) readWindow(id int64, step jobStep) outputWindow {
 	best := outputWindow{cut: true}
+	complete := false
 	f.api.stepLog(id, step.Number, func(log io.Reader) error {
 		var body bytes.Buffer
 		readErr := readLog(log, step.Conclusion != "success", func(line string) error {
@@ -417,6 +418,7 @@ func (f *follower) readWindow(id int64, step jobStep) outputWindow {
 		if n, saved := window.replaySize(), best.replaySize(); err == nil &&
 			(n > saved || n == saved && (best.cut || !window.cut)) {
 			best = window
+			complete = readErr == nil && !window.cut
 		}
 		// An interrupted shell can stop before either marker. End retries
 		// on a finished download without losing a longer prefix.
@@ -434,6 +436,9 @@ func (f *follower) readWindow(id int64, step jobStep) outputWindow {
 		}
 		return nil
 	})
+	// A literal can look like a closing marker at a broken read boundary.
+	// Keep its framing evidence, but only a complete download proves coverage.
+	best.cut = !complete
 	return best
 }
 
