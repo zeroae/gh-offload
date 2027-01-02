@@ -22,7 +22,7 @@ type result struct {
 	out, err string
 }
 
-func invoke(dir string, transport http.RoundTripper, clock *testClock, args ...string) result {
+func invoke(dir string, transport http.RoundTripper, clock clock, args ...string) result {
 	var out, stderr bytes.Buffer
 	code := run(args, dir, &out, &stderr, transport, clock)
 	return result{code, out.String(), stderr.String()}

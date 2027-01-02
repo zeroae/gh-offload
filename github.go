@@ -252,6 +252,14 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 	}
 	backoff, missing := time.Second, 0
 	var lastFailure error
+	// A hard deadline can expire during a read, in a retry wait, or
+	// just after the timer wakes. Keep the cause of the retry in all three.
+	deadlineError := func(err error) error {
+		if err == context.DeadlineExceeded && lastFailure != nil && api.ctx.Err() == nil {
+			return lastFailure
+		}
+		return err
+	}
 	for {
 		bounded := *client
 		if !api.deadline.IsZero() && !api.waitOnly {
@@ -259,7 +267,7 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 			if remaining > 0 {
 				bounded.Timeout = min(remaining, bounded.Timeout)
 			} else if err := api.wait(0); err != nil {
-				return nil, err
+				return nil, deadlineError(err)
 			}
 		}
 		res, err := getURL(api.ctx, &bounded, api.url(path))
@@ -305,10 +313,7 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		// response body. Its expiry says nothing about network health.
 		if bounded.Timeout < client.Timeout && api.onDeadline == nil &&
 			errors.Is(err, context.DeadlineExceeded) && !api.clock.Now().Before(api.deadline) && api.ctx.Err() == nil {
-			if lastFailure != nil {
-				return nil, lastFailure
-			}
-			return nil, context.DeadlineExceeded
+			return nil, deadlineError(context.DeadlineExceeded)
 		}
 		if errors.Is(err, errGHAuth) {
 			err = errGHAuth
@@ -322,13 +327,10 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		if !retry || api.clock.Now().Add(delay).After(until) {
 			return nil, fmt.Errorf("cannot read %s: %w", label, err)
 		}
-		if waitErr := api.wait(delay); waitErr != nil {
-			if waitErr == context.DeadlineExceeded {
-				return nil, err
-			}
-			return nil, waitErr
-		}
 		lastFailure = err
+		if waitErr := api.wait(delay); waitErr != nil {
+			return nil, deadlineError(waitErr)
+		}
 	}
 }
 

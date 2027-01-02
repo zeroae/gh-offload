@@ -141,6 +141,47 @@ func TestDiscoveryDeadlinePreservesFailureBeforeFinalRetry(t *testing.T) {
 	}
 }
 
+type lateTimerClock struct {
+	*testClock
+	lateAt time.Time
+}
+
+func (c lateTimerClock) Wait(ctx context.Context, d time.Duration) error {
+	if c.Now().Add(d).Equal(c.lateAt) {
+		d += 2 * time.Millisecond
+	}
+	return c.testClock.Wait(ctx, d)
+}
+
+func TestDiscoveryKeepsAccessFailureWhenRetryWakesLate(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	deadline := a.start.Add(2 * time.Minute)
+	clock := lateTimerClock{a.clock, deadline.Add(-time.Millisecond)}
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/actions/runs") {
+			return a.RoundTrip(req)
+		}
+		elapsed := clock.Now().Sub(a.start)
+		if elapsed < 112*time.Second {
+			return response(200, `{"workflow_runs":[]}`), nil
+		}
+		if elapsed == 112*time.Second {
+			clock.Sleep(time.Second - time.Millisecond)
+		}
+		if !clock.Now().Before(deadline) {
+			t.Fatal("retried after the discovery deadline")
+		}
+		return nil, fmt.Errorf("raw detail: %w", errGHAuth)
+	})
+	got := invoke(r.dir, transport, clock, "--", "true")
+	if clock.Now().Sub(deadline) != time.Millisecond || got.code != 125 || got.out != "" {
+		t.Fatalf("after %s, got %+v", clock.Now().Sub(a.start), got)
+	}
+	contains(t, got.err, "no result", "earlier listings", "gh auth status")
+	excludes(t, got.err, "Actions may be disabled", "actions/runs", "raw detail")
+}
+
 func TestDiscoveryReportsSustainedAccessFailure(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
