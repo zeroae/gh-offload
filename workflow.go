@@ -111,18 +111,28 @@ var showWindow string
 
 var prepareOutput = `d="$RUNNER_TEMP/offload"
 mkdir "$d"
+mkfifo "$d/pipe"
 : > "$d/log"
 echo 0 > "$d/pos"
 cat > "$d/show-window" <<'OFFLOAD_EOF'
 ` + showWindow + "OFFLOAD_EOF\n"
 
 func captureOutput(command []string) string {
-	// A quoted prefix keeps even a keyword or assignment in command position literal.
-	// The runner invokes bash -e. Always signal completion after tee
-	// drains the pipe, then return the command's own status.
+	// Keep bash -e inside the command and quote even a leading keyword
+	// or assignment. Give tee the runner's five seconds to drain if a
+	// descendant inherited the pipe, then close it and reap the reader.
 	return `set +e
-{ ''` + shellCommand(command) + `; } 2>&1 | /usr/bin/tee "$RUNNER_TEMP/offload/log"
-status=${PIPESTATUS[0]}
+/usr/bin/tee "$RUNNER_TEMP/offload/log" < "$RUNNER_TEMP/offload/pipe" &
+trap 'kill "$!" 2>/dev/null' EXIT
+(set -e; ''` + shellCommand(command) + `) > "$RUNNER_TEMP/offload/pipe" 2>&1
+status=$?
+for ((i=0; i<50; i++)); do
+  kill -0 "$!" 2>/dev/null || break
+  /bin/sleep 0.1
+done
+kill "$!" 2>/dev/null
+wait "$!" 2>/dev/null
+trap - EXIT
 /usr/bin/touch "$RUNNER_TEMP/offload/done"
 exit "$status"`
 }

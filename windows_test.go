@@ -93,6 +93,29 @@ func TestRunnerExecutesLiteralCommandName(t *testing.T) {
 	}
 }
 
+func TestRunnerKeepsBashErrexit(t *testing.T) {
+	steps := pushedSteps(t, "eval", "echo before; false; echo after")
+	dir := t.TempDir()
+	cmd := shellStep(t, dir, steps[1].Run+"\n"+steps[2].Run)
+	if out, err := cmd.CombinedOutput(); err == nil || cmd.ProcessState.ExitCode() != 1 || string(out) != "before\n" {
+		t.Fatalf("got %q (%v)", out, err)
+	}
+}
+
+func TestRunnerDrainsOutputWithoutWaitingForAnInheritedPipe(t *testing.T) {
+	steps := pushedSteps(t, "sh", "-c", `(sleep 0.1; echo late; sleep 9) & echo done; exit 3`)
+	dir := t.TempDir()
+	cmd := shellStep(t, dir, steps[1].Run+"\n"+steps[2].Run)
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	if elapsed := time.Since(start); elapsed > 7*time.Second || cmd.ProcessState.ExitCode() != 3 || string(out) != "done\nlate\n" {
+		t.Fatalf("after %s got %q (%v)", elapsed, out, err)
+	}
+	if tail, err := shellStep(t, dir, steps[3].Run).CombinedOutput(); err != nil || !bytes.Contains(tail, out) {
+		t.Fatalf("replay: %q (%v)", tail, err)
+	}
+}
+
 func TestRunnerShowsWholeLinesAcrossWindowsAndKeepsCommandExit(t *testing.T) {
 	// Hold the command open across the first window. Acknowledge a line
 	// while the window is still open, so end-only replay would fail.
