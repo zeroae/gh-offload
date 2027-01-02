@@ -213,7 +213,9 @@ func TestFailedCommandReturnsItsOwnExitCodeFromTheAnnotation(t *testing.T) {
 	for _, code := range []int{7, 124, 125, 130} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			r := newRepo(t)
-			a := newActions(r)
+			a := &windowRun{actions: newActions(r), windows: []windowLog{
+				{2 * time.Second, windowBody(stamp + "Process completed with exit code 3.\n" + stamp + "stderr\n")},
+			}}
 			a.exit = code
 			got := invoke(r.dir, a, a.clock, "--", "sh", "-c", fmt.Sprintf("echo 'Process completed with exit code 3.'; echo stderr >&2; exit %d", code))
 			if got.code != code || got.out != "Process completed with exit code 3.\nstderr\n" {
@@ -489,7 +491,7 @@ func TestPushedWorkflowRunsOnePieceWithLiteralArgumentsAndEnvironment(t *testing
 		j.Strategy.FailFast == nil || *j.Strategy.FailFast || !reflect.DeepEqual(j.Strategy.Matrix, map[string][]int{"piece": {1}}) {
 		t.Errorf("unexpected Piece or machine: %s", body)
 	}
-	if len(j.Steps) != 2 || !strings.HasPrefix(j.Steps[0].Uses, "actions/checkout@") || j.Steps[0].With["persist-credentials"] != false || j.Steps[1].Name != "offload" {
+	if len(j.Steps) < 3 || !strings.HasPrefix(j.Steps[0].Uses, "actions/checkout@") || j.Steps[0].With["persist-credentials"] != false || j.Steps[2].Name != "offload" {
 		t.Fatalf("unexpected steps: %s", body)
 	}
 	// Apply only the runner's literal expression and let a real shell
@@ -499,11 +501,15 @@ func TestPushedWorkflowRunsOnePieceWithLiteralArgumentsAndEnvironment(t *testing
 		excludes(t, strings.ReplaceAll(s, escape, ""), "${{")
 		return strings.ReplaceAll(s, escape, "${{")
 	}
-	step := j.Steps[1]
+	runner := t.TempDir()
+	if out, err := shellStep(t, runner, j.Steps[1].Run).CombinedOutput(); err != nil {
+		t.Fatalf("prepare: %s (%v)", out, err)
+	}
+	step := j.Steps[2]
 	if expand(step.Dir) != folder {
 		t.Fatalf("wrong working directory %q", step.Dir)
 	}
-	cmd := exec.Command("bash", "-e", "-c", expand(step.Run))
+	cmd := shellStep(t, runner, expand(step.Run))
 	cmd.Dir = dir
 	cmd.Env = append(cmd.Environ(), "FIRST="+expand(step.Env["FIRST"]), "SECOND="+expand(step.Env["SECOND"]))
 	out, err := cmd.Output()
@@ -686,7 +692,7 @@ func TestIgnoredOnlyWorkingDirectoryExistsOnRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, step := range workflow.Jobs["piece"].Steps {
-		cmd := exec.Command("bash", "-e", "-c", step.Run)
+		cmd := shellStep(t, runner, step.Run)
 		cmd.Dir = filepath.Join(runner, step.Dir)
 		out, err := cmd.Output()
 		if err != nil {
@@ -709,13 +715,20 @@ func TestFailedCommandChecksAllFailureAnnotations(t *testing.T) {
 		code           int
 	}{
 		{"second page", "[" + note + "]", 7},
+		{"failed window", `[{"annotation_level":"failure","message":"Process completed with exit code 1."}]`, 125},
 		{"missing", "[]", 125},
+		{"wait diagnostic", `[{"annotation_level":"failure","message":"Background step failed with exit code 1."}]`, 125},
 		{"ambiguous", "[" + note + `,{"annotation_level":"failure","message":"Process completed with exit code 8."}]`, 125},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo(t)
-			a := newActions(r)
+			a := &windowRun{actions: newActions(r), windows: []windowLog{
+				{2 * time.Second, windowBody(stamp + "Process completed with exit code 3.\n" + stamp + "stderr\n")},
+			}}
 			a.exit = 7
+			if tc.name == "failed window" {
+				a.lastWindowConclusion = "failure"
+			}
 			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 				if strings.HasSuffix(req.URL.Path, "/annotations") {
 					if req.URL.Query().Get("page") == "2" {

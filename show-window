@@ -1,0 +1,74 @@
+#!/bin/bash
+# Show complete lines as they arrive, keeping the byte offset for the
+# next window. Check for completion before measuring the last write.
+set -e
+export LC_ALL=C
+d=$RUNNER_TEMP/offload
+until=$((SECONDS + $1))
+# Save byte and record positions together. A cancellation can stop cat
+# before either advances, so the next window can overlap this one.
+read -r from records commands trailing < "$d/pos"
+echo "offload-from $records${commands:+ $commands}${trailing:+ $trailing}"
+token=offload-$RANDOM$RANDOM$RANDOM
+suffix=
+echo "::stop-commands::$token"
+while :; do
+  done=false
+  if [ -e "$d/done" ]; then done=true; fi
+  # A cancelled command may never signal done. There is no next window
+  # to finish a fragment once the post-wait step reaches its last read.
+  if [ "$2" = rest ] && [ "$SECONDS" -ge "$until" ]; then done=true; fi
+  size=$(wc -c < "$d/log")
+  if [ "$size" -gt "$from" ]; then
+    tail -c +$((from + 1)) "$d/log" | head -c $((size - from)) > "$d/chunk"
+    last=$(tail -c 1 "$d/chunk" | tr '\000' x)
+    if [ -n "$last" ]; then
+      if "$done"; then
+        # The resume marker needs its own line. Tell the follower to
+        # remove just the newline added here.
+        if [ "$last" != $'\r' ]; then suffix=no-newline; fi
+      else
+        # Hold a trailing CR until we know whether an LF follows.
+        partial=$(tr '\r' '\n' < "$d/chunk" | tail -n 1 | wc -c)
+        size=$((size - partial))
+      fi
+    fi
+    if [ "$size" -gt "$from" ]; then
+      head -c $((size - from)) "$d/chunk" > "$d/lines"
+      if [ -n "$suffix" ]; then printf '\n' >> "$d/lines"; fi
+      cat "$d/lines"
+      from=$size
+      # Count CRLF, CR and LF once, including commands hidden outside
+      # stop-commands. Keep the original bytes for replay above.
+      tr '\000' '\001' < "$d/lines" | awk '{ sub(/\r$/, ""); gsub(/\r/, "\n"); print }' > "$d/records"
+      # Count possible commands even during suspension. These are
+      # source positions. The command log can have a different length.
+      awk -v from="$from" -v n="$records" -v commands="$commands" -v trailing="$trailing" '
+        { n++ }
+        /^[^[:graph:]]*::.*::|##\[/ {
+          commands++; trailing++; next
+        }
+        { trailing = 0 }
+        END {
+          printf "%.0f %.0f", from, n
+          if (commands) printf " %.0f", commands
+          if (trailing) printf " %.0f", trailing
+          print ""
+        }' "$d/records" > "$d/next"
+      read -r from records commands trailing < "$d/next"
+      mv "$d/next" "$d/pos"
+    fi
+  fi
+  if "$done"; then break; fi
+  if [ "$SECONDS" -ge "$until" ]; then
+    if [ "$2" = rest ]; then continue; fi
+    break
+  fi
+  sleep 1
+done
+echo "::$token::$suffix"
+if [ -s "$d/records" ]; then
+  line=$(tail -n 1 "$d/records" | sed $'s/\033\\[[0-9;]*[A-Za-z]//g' | tr -d '\000-\037' | cut -c 1-200)
+  echo "OFFLOAD_LINE=$line" >> "$GITHUB_ENV"
+fi
+if "$done"; then echo 'OFFLOAD_DONE=1' >> "$GITHUB_ENV"; fi

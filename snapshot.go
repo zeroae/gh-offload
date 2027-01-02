@@ -15,6 +15,7 @@ type snapshot struct {
 	tree, parent     string
 	omitted          []string
 	files, untracked int
+	commandNumber    int
 }
 
 // Stage the working tree in a private copy. Only Git objects go into the
@@ -61,7 +62,7 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 		}
 		createDir = files == ""
 	}
-	workflow, limits, err := o.workflow(dir, createDir, modules)
+	workflow, commandNumber, limits, err := o.workflow(dir, createDir, modules)
 	problems = append(problems, limits...)
 	if err != nil {
 		return snapshot{}, problems, err
@@ -81,7 +82,7 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 	if err != nil {
 		return snapshot{}, problems, err
 	}
-	s := snapshot{tree: tree, parent: parent, omitted: omitted}
+	s := snapshot{tree: tree, parent: parent, omitted: omitted, commandNumber: commandNumber}
 	issues, err := s.check(g, o, untracked)
 	return s, append(problems, issues...), err
 }

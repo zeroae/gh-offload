@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +16,12 @@ import (
 type follower struct {
 	api             *github
 	runID           int64
+	runURL          string
 	completed       bool
+	commandNumber   int
+	lastWindow      int
+	position        outputCursor
+	gap             bool
 	clock           clock
 	started, pushed time.Time
 	limit           time.Duration
@@ -53,7 +57,7 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 			for _, r := range page.Runs {
 				path, _, _ := strings.Cut(r.Path, "@")
 				if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
-					f.runID = r.ID
+					f.runID, f.runURL = r.ID, r.HTMLURL
 					f.completed = r.Status == "completed"
 					fmt.Fprintln(f.stderr, " ", r.HTMLURL)
 					return r, nil
@@ -82,6 +86,10 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 }
 
 func (f *follower) follow(sha string) (int, error) {
+	// Let Write report EPIPE so the completed branch still gets deleted.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	defer signal.Stop(pipe)
 	run, err := f.findRun(sha)
 	if err != nil {
 		return 125, err
@@ -98,48 +106,63 @@ func (f *follower) follow(sha string) (int, error) {
 	for {
 		done := run.Status == "completed"
 		f.completed = done
-		if !started || done {
-			if done {
+		if done {
+			poll.deadline = time.Time{}
+		}
+		// Let a running workflow report the Piece's actual start
+		// before warning, but still warn during a retry wait.
+		poll.waitOnly = run.Status == "in_progress"
+		pieces, err := poll.jobs(run.ID)
+		poll.waitOnly = false
+		if err != nil {
+			return 125, err
+		}
+		for _, p := range pieces {
+			queued = queued || p.Status == "queued"
+			if !started && p.gotMachine() {
+				at := p.StartedAt
+				if at.IsZero() {
+					at = f.clock.Now()
+				}
+				// A slow read can also confirm that the Piece started late.
+				if !warned && !p.StartedAt.Before(warnAt) && !f.clock.Now().Before(warnAt) {
+					poll.onDeadline()
+				}
 				poll.deadline = time.Time{}
-			}
-			// Let a running workflow report the Piece's actual start
-			// before warning, but still warn during a retry wait.
-			poll.waitOnly = run.Status == "in_progress"
-			pieces, err := poll.jobs(run.ID)
-			poll.waitOnly = false
-			if err != nil {
-				return 125, err
-			}
-			for _, p := range pieces {
-				queued = queued || p.Status == "queued"
-				if !started && p.gotMachine() {
-					at := p.StartedAt
-					if at.IsZero() {
-						at = f.clock.Now()
-					}
-					// A slow read can also confirm that the Piece started late.
-					if !warned && !p.StartedAt.Before(warnAt) && !f.clock.Now().Before(warnAt) {
-						poll.onDeadline()
-					}
-					poll.deadline = time.Time{}
-					fmt.Fprintf(f.stderr, "  started after %s\n", max(0, at.Sub(f.started).Round(time.Second)))
-					started = true
-				}
-			}
-			if done {
-				if queued && !started && f.clock.Now().Sub(f.pushed) >= 24*time.Hour {
-					return 125, fmt.Errorf("GitHub dropped the queued job after 24 hours")
-				}
-				if len(pieces) == 0 {
-					return 125, f.api.rejectedWorkflow(run.CheckSuiteID)
-				}
-				if len(pieces) != 1 {
-					return 125, fmt.Errorf("expected one Piece, got %d", len(pieces))
-				}
-				return f.result(pieces[0])
+				fmt.Fprintf(f.stderr, "  started after %s\n", max(0, at.Sub(f.started).Round(time.Second)))
+				started = true
 			}
 		}
+		if len(pieces) == 1 {
+			// While the Piece is running, the jobs response alone tells
+			// us when to fetch logs. Confirm the run ended before cleanup.
+			if !done && pieces[0].Status == "completed" {
+				if err := poll.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
+					return 125, err
+				}
+				done = run.Status == "completed"
+				f.completed = done
+			}
+			if err := f.showWindows(pieces[0]); err != nil {
+				return 125, err
+			}
+		}
+		if done {
+			if queued && !started && f.clock.Now().Sub(f.pushed) >= 24*time.Hour {
+				return 125, fmt.Errorf("GitHub dropped the queued job after 24 hours")
+			}
+			if len(pieces) == 0 {
+				return 125, f.api.rejectedWorkflow(run.CheckSuiteID)
+			}
+			if len(pieces) != 1 {
+				return 125, fmt.Errorf("expected one Piece, got %d", len(pieces))
+			}
+			return f.result(pieces[0])
+		}
 		delay := 15 * time.Second
+		if started {
+			delay = 6 * time.Second
+		}
 		if f.clock.Now().Sub(f.pushed) < time.Minute {
 			delay = 3 * time.Second
 		}
@@ -162,6 +185,9 @@ func (f *follower) follow(sha string) (int, error) {
 		if err := poll.wait(delay); err != nil {
 			return 125, err
 		}
+		if len(pieces) == 1 && (pieces[0].Status == "in_progress" || pieces[0].Status == "completed") {
+			continue
+		}
 		if err := poll.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {
 			return 125, err
 		}
@@ -176,35 +202,42 @@ var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by @?[a-zA-Z0-9
 func (f *follower) result(p job) (int, error) {
 	var command jobStep
 	for _, s := range p.Steps {
-		if s.Name == "offload" {
+		if s.Number > f.commandNumber {
+			break
+		}
+		if s.Number == f.commandNumber && s.Name == "offload" {
 			command = s
 			break
 		}
 		if s.Conclusion == "failure" {
 			if s.Name == "submodules" {
-				if err := f.printStepLog(f.stderr, p.ID, s); err != nil {
+				err := f.streamStep(p.ID, s, func(line string) error {
+					_, err := io.WriteString(f.stderr, line)
+					return err
+				})
+				if err != nil {
 					fmt.Fprintln(f.stderr, "  cannot show Git's error:", err)
 				}
 			}
 			return 125, fmt.Errorf("command did not start because %s failed", s.Name)
 		}
 	}
-	if command.Conclusion == "success" || command.Conclusion == "failure" {
-		if err := f.printStepLog(f.stdout, p.ID, command); err != nil {
-			return 125, err
-		}
-		if command.Conclusion == "success" {
-			return 0, nil
+	switch command.Conclusion {
+	case "success":
+		return 0, nil
+	case "failure":
+		// Annotations belong to the job. Wait propagates the command's
+		// failure, but a replay shell can report its own exit code.
+		for _, s := range p.Steps {
+			offset := s.Number - command.Number
+			if s.Conclusion == "failure" && (offset > 0 && offset <= windowCount || offset == restOffset) {
+				return 125, fmt.Errorf("a failed output window makes the command's exit code annotation ambiguous")
+			}
 		}
 		return f.exitCode(p.ID)
 	}
-	// A cancelled step alone identifies neither a timeout nor a person.
 	started := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
-	if started {
-		if err := f.printStepLog(f.stdout, p.ID, command); err != nil {
-			fmt.Fprintln(f.stderr, " ", err)
-		}
-	}
+	// A cancelled step alone identifies neither a timeout nor a person.
 	timedOut := p.Conclusion == "timed_out" || command.Conclusion == "timed_out"
 	if !timedOut && (p.Conclusion == "cancelled" || started) {
 		notes, err := f.api.annotations(p.ID)
@@ -236,19 +269,6 @@ func (f *follower) result(p job) (int, error) {
 	return 125, fmt.Errorf("command did not finish")
 }
 
-func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
-	log, err := f.api.stepLog(id, step.Number)
-	if err != nil {
-		return err
-	}
-	defer log.Close()
-	// Let Write report EPIPE so the completed branch still gets deleted.
-	pipe := make(chan os.Signal, 1)
-	signal.Notify(pipe, syscall.SIGPIPE)
-	defer signal.Stop(pipe)
-	return printLog(w, log, step.Conclusion != "success")
-}
-
 var exitMessage = regexp.MustCompile(`^Process completed with exit code ([0-9]+)\.$`)
 
 // A log can contain anything the program printed. Only the check run's
@@ -274,44 +294,4 @@ func (f *follower) exitCode(id int64) (int, error) {
 		return 125, fmt.Errorf("GitHub reported failure without an exit code annotation")
 	}
 	return code, nil
-}
-
-// The runner prefixes the first timestamp of each 2 MiB block with a BOM.
-var timestamp = regexp.MustCompile(`^\x{FEFF}?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z `)
-
-func printLog(w io.Writer, body io.Reader, failed bool) error {
-	r := bufio.NewReader(body)
-	header := false
-	for first := true; ; first = false {
-		line, err := r.ReadString('\n')
-		if stamp := timestamp.FindStringIndex(line); stamp != nil {
-			line = line[stamp[1]:]
-		}
-		if first {
-			header = strings.HasPrefix(line, "##[group]") || strings.HasPrefix(line, "##[endgroup]")
-		}
-		if header {
-			header = !strings.HasPrefix(line, "##[endgroup]")
-		} else {
-			// Only the final runner diagnostic belongs to a failed step.
-			// Identical lines in command output must survive.
-			if msg, ok := strings.CutPrefix(line, "##[error]"); failed && ok {
-				msg = strings.TrimRight(msg, "\r\n")
-				if exitMessage.MatchString(msg) || msg == "The operation was canceled." {
-					if _, next := r.Peek(1); next == io.EOF {
-						return nil
-					}
-				}
-			}
-			if _, writeErr := io.WriteString(w, line); writeErr != nil {
-				return writeErr
-			}
-		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
 }

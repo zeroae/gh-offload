@@ -203,7 +203,7 @@ func runSubmoduleStep(t *testing.T, r *repo, sha string) string {
 		t.Fatal(err)
 	}
 	steps := workflow.Jobs["piece"].Steps
-	if len(steps) != 3 || !strings.HasPrefix(steps[0].Uses, "actions/checkout@") || steps[1].Name != "submodules" || steps[2].Name != "offload" {
+	if len(steps) < 4 || !strings.HasPrefix(steps[0].Uses, "actions/checkout@") || steps[1].Name != "submodules" || steps[3].Name != "offload" {
 		t.Fatalf("expected submodule checkout before the command, got %v", steps)
 	}
 	const escape = "${{ '${{' }}"

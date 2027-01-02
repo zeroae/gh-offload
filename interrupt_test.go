@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -41,6 +42,25 @@ func signalCommand(t *testing.T, r *repo, scenario string) result {
 	return result{cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()}
 }
 
+type interruptRead func()
+
+func (interrupt interruptRead) Read([]byte) (int, error) {
+	interrupt()
+	return 0, context.Canceled
+}
+
+type interruptClock struct {
+	*testClock
+	onWait func(context.Context)
+}
+
+func (c *interruptClock) Wait(ctx context.Context, d time.Duration) error {
+	if c.onWait != nil {
+		c.onWait(ctx)
+	}
+	return c.testClock.Wait(ctx, d)
+}
+
 func TestSignalCommand(t *testing.T) {
 	scenario := os.Getenv("OFFLOAD_TEST_SIGNAL")
 	if scenario == "" {
@@ -66,13 +86,20 @@ func TestSignalCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 		at = ""
-	case "during discovery", "missing run":
+	case "during discovery", "discovery response", "missing run":
 		at += "/actions/runs"
 	case "queued":
 		at += "/actions/runs/24/jobs"
+	case "window read", "window retry":
+		at += "/actions/jobs/56/steps/6/logs"
+	case "final window":
+		at += "/actions/jobs/56/steps/130/logs"
 	case "log download":
 		at += "/actions/jobs/56/steps/3/logs"
-	case "known run", "hangup", "terminate":
+	case "after output":
+		a.exit = 7
+		at += "/check-runs/56/annotations"
+	case "known run", "unconfirmed request", "hangup", "terminate":
 		at += "/actions/runs/24"
 		if scenario == "hangup" {
 			sig = syscall.SIGHUP
@@ -82,10 +109,29 @@ func TestSignalCommand(t *testing.T) {
 	default:
 		t.Fatalf("unknown signal scenario %q", scenario)
 	}
-	signalled, cancelled := scenario == "after receive", false
+	signalled := false
+	clock := &interruptClock{testClock: a.clock}
+	sendSignal := func(ctx context.Context) {
+		if signalled {
+			t.Fatal("waited again after Ctrl-C")
+		}
+		signalled = true
+		if err := syscall.Kill(os.Getpid(), sig); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+			t.Fatalf("signal did not stop %s", scenario)
+		}
+	}
+	var cancelAt time.Time
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
-		if cancelled {
+		if !cancelAt.IsZero() {
 			t.Fatalf("unexpected request after cancel: %s %s", req.Method, req.URL)
+		}
+		if scenario == "after receive" && req.URL.Path == base+"/actions/runs" {
+			signalled = true // The post-receive hook already sent Ctrl-C.
 		}
 		if scenario == "missing run" && req.URL.Path == at {
 			elapsed := a.clock.Now().Sub(a.start)
@@ -97,17 +143,26 @@ func TestSignalCommand(t *testing.T) {
 			}
 		}
 		if !signalled && req.URL.Path == at {
-			signalled = true
-			if err := syscall.Kill(os.Getpid(), sig); err != nil {
-				t.Fatal(err)
+			if scenario == "discovery response" {
+				// The run finishes before the first listing comes back.
+				a.clock.Sleep(12 * time.Second)
 			}
-			select {
-			case <-req.Context().Done():
-			case <-time.After(3 * time.Second):
-				t.Fatalf("signal did not stop %s", req.URL.Path)
+			if scenario == "after output" {
+				// Cleanup must warn if someone has moved the completed branch.
+				r.remote("update-ref", "refs/heads/"+a.ref, r.remote("rev-parse", "main"), a.sha)
 			}
-			if scenario == "queued" {
-				// The queued response made it back as Ctrl-C arrived.
+			switch scenario {
+			case "window read", "final window":
+				res := response(200, stamp+"::stop-commands::***\n"+stamp+"partial")
+				res.Body = io.NopCloser(io.MultiReader(res.Body, interruptRead(func() { sendSignal(req.Context()) })))
+				return res, nil
+			case "window retry":
+				clock.onWait = sendSignal
+				return response(404, ""), nil
+			}
+			sendSignal(req.Context())
+			if scenario == "queued" || scenario == "discovery response" {
+				// The response made it back as Ctrl-C arrived.
 				return a.RoundTrip(req)
 			}
 			return nil, req.Context().Err()
@@ -116,28 +171,50 @@ func TestSignalCommand(t *testing.T) {
 			if sig != syscall.SIGINT || !signalled || req.Context().Err() != nil || a.clock.Now().Sub(a.start) < 2*time.Second {
 				t.Fatal("expected a fresh cancel request for the matching run")
 			}
-			cancelled = true
+			cancelAt = a.clock.Now()
 			if scenario == "known run" {
 				return response(409, `{"message":"Cannot cancel a workflow run that is completed."}`), nil
 			}
+			if scenario == "unconfirmed request" {
+				return nil, io.ErrUnexpectedEOF
+			}
 			return response(202, ""), nil
 		}
-		if signalled && scenario != "after receive" && (scenario != "during discovery" || req.URL.Path != at) {
+		discovering := (scenario == "after receive" || scenario == "during discovery") && req.URL.Path == base+"/actions/runs"
+		if signalled && !discovering {
 			t.Fatalf("unexpected request after Ctrl-C: %s %s", req.Method, req.URL)
+		}
+		if scenario == "window read" || scenario == "window retry" || scenario == "final window" {
+			w := windowRun{actions: a, windows: []windowLog{
+				{10 * time.Second, windowBody(stamp + "shown\n")},
+				{10 * time.Second, windowBody(stamp + "later\n")},
+				{10 * time.Second, windowBody("")},
+			}}
+			if scenario == "final window" {
+				w.windows, w.cancelled, w.rest = w.windows[:1], true, windowBody("")
+			}
+			return w.RoundTrip(req)
 		}
 		return a.RoundTrip(req)
 	})
-	code := run([]string{"--", "sleep", "60"}, r.dir, os.Stdout, os.Stderr, transport, a.clock)
-	if scenario == "missing run" {
+	code := run([]string{"--", "sleep", "60"}, r.dir, os.Stdout, os.Stderr, transport, clock)
+	cancelled := !cancelAt.IsZero()
+	if cancelled && !a.clock.Now().Equal(cancelAt) {
+		t.Fatal("waited after the cancellation request")
+	}
+	switch scenario {
+	case "missing run":
 		if cancelled || a.clock.Now().Sub(a.start) != 2*time.Minute {
 			t.Fatal("expected discovery to end at two minutes without sending a cancellation request")
 		}
-	} else if scenario == "log download" || scenario == "cleanup" || scenario == "closed pipe" {
+	case "before push", "log download", "after output", "discovery response", "cleanup", "closed pipe", "final window":
 		if cancelled {
-			t.Fatal("sent a cancellation after completion")
+			t.Fatal("sent a cancellation without an active run")
 		}
-	} else if scenario != "before push" && !cancelled {
-		t.Fatal("no cancellation request")
+	default:
+		if !cancelled {
+			t.Fatal("no cancellation request")
+		}
 	}
 	if !t.Failed() {
 		os.Exit(code)
@@ -150,7 +227,10 @@ func TestCtrlCWithNoMatchingRunKeepsTheDiscoveryDeadline(t *testing.T) {
 	if got.code != 130 || got.out != "" {
 		t.Fatalf("Ctrl-C with no matching run, got %+v", got)
 	}
-	contains(t, got.err, "could not request cancellation", "no matching run")
+	lines := strings.Split(strings.TrimSpace(got.err), "\n")
+	contains(t, lines[len(lines)-1], "could not request cancellation", "no matching run within 2 minutes of the push",
+		"Actions may be disabled", "workflow run limit")
+	excludes(t, got.err, "https://", "/actions/runs/")
 	if r.remote("for-each-ref", "refs/heads/offload/") == "" {
 		t.Error("removed the branch without finding a completed run")
 	}
@@ -169,6 +249,7 @@ func TestCtrlCBeforePushLeavesBothRepositoriesAlone(t *testing.T) {
 		t.Fatalf("Ctrl-C before push, got %+v", got)
 	}
 	contains(t, got.err, "cancelled", "nothing was sent")
+	excludes(t, got.err, "https://", "/actions/runs/")
 	r.checkUserState(before)
 	if refs != r.remote("for-each-ref") || objects != r.remote("count-objects", "-v") {
 		t.Error("Ctrl-C before push sent data to the remote")
@@ -184,8 +265,10 @@ func TestCtrlCAfterPushCancelsOnlyTheMatchingRun(t *testing.T) {
 	}{
 		{"after receive", accepted, false},
 		{"during discovery", accepted, false},
+		{"discovery response", "interrupted, run already completed", true},
 		{"queued", accepted, false},
 		{"known run", rejected, false},
+		{"unconfirmed request", "could not confirm the cancellation request", false},
 		{"log download", "already completed", true},
 	} {
 		t.Run(tc.when, func(t *testing.T) {
@@ -194,11 +277,11 @@ func TestCtrlCAfterPushCancelsOnlyTheMatchingRun(t *testing.T) {
 			if got.code != 130 || got.out != "" {
 				t.Fatalf("Ctrl-C after push, got %+v", got)
 			}
-			contains(t, got.err, "https://github.com/zeroae/example/actions/runs/24")
-			excludes(t, got.err, "exit 130", "cancelled", "no result", "nothing was sent", "could not delete")
+			excludes(t, got.err, "exit 130", "cancelled", "no result", "nothing was sent", "could not delete", "api.github.com")
 			lines := strings.Split(strings.TrimSpace(got.err), "\n")
 			last := lines[len(lines)-1]
-			contains(t, last, tc.lastLine)
+			offload, _, _ := strings.Cut(lines[0], ":")
+			contains(t, last, offload+":", tc.lastLine, "https://github.com/zeroae/example/actions/runs/24")
 
 			branch := r.remote("for-each-ref", "--format=%(refname:short)", "refs/heads/offload/")
 			if tc.completed {
@@ -214,6 +297,22 @@ func TestCtrlCAfterPushCancelsOnlyTheMatchingRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCtrlCAfterOutputKeepsTheRunOnTheLastLineDespiteACleanupWarning(t *testing.T) {
+	r := newRepo(t)
+	got := signalCommand(t, r, "after output")
+	if got.code != 130 || got.out != "Process completed with exit code 3.\nstderr\n" {
+		t.Fatalf("Ctrl-C after output, got %+v", got)
+	}
+	branch := r.remote("for-each-ref", "--format=%(refname:short)", "refs/heads/offload/")
+	if branch == "" || r.remote("rev-parse", branch) != r.remote("rev-parse", "main") {
+		t.Fatal("cleanup changed the replacement branch")
+	}
+	contains(t, got.err, "could not delete "+branch)
+	lines := strings.Split(strings.TrimSpace(got.err), "\n")
+	contains(t, lines[len(lines)-1], "offload "+strings.TrimPrefix(branch, "offload/"),
+		"interrupted, run already completed", "https://github.com/zeroae/example/actions/runs/24")
 }
 
 func TestHangupAndTerminationLeaveTheOffloadRunning(t *testing.T) {
@@ -240,7 +339,8 @@ func TestHelpExplainsInterruptsAndTheGhExitCode(t *testing.T) {
 	}
 	text := strings.Join(strings.Fields(got.out), " ")
 	contains(t, text, "Ctrl-C", "before the push", "cancellation request", "exit 130",
-		"terminal", "local time limit", "gh may exit first", "shell", "prompt", "last line")
+		"open window", "up to a minute of output", "last line on stderr", "GitHub run",
+		"job log", "terminal", "local time limit", "gh may exit first", "shell", "prompt")
 }
 
 func TestCtrlCDuringCleanupKeepsTheCompletedResult(t *testing.T) {
@@ -261,4 +361,32 @@ func TestClosedStdoutStillDeletesCompletedBranch(t *testing.T) {
 	}
 	contains(t, got.err, "no result", "broken pipe")
 	excludes(t, got.err, "cancel")
+}
+
+func TestCtrlCDuringFinalWindowKeepsShownLines(t *testing.T) {
+	r := newRepo(t)
+	got := signalCommand(t, r, "final window")
+	if got.code != 130 || got.out != "shown\n" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "interrupted, run already completed")
+	excludes(t, got.err, "output may be incomplete")
+}
+
+func TestCtrlCDuringWindowReadOrRetryKeepsShownLines(t *testing.T) {
+	for _, scenario := range []string{"window read", "window retry"} {
+		t.Run(scenario, func(t *testing.T) {
+			r := newRepo(t)
+			got := signalCommand(t, r, scenario)
+			if got.code != 130 || got.out != "shown\n" {
+				t.Fatalf("got %+v", got)
+			}
+			lines := strings.Split(strings.TrimSpace(got.err), "\n")
+			contains(t, lines[len(lines)-1], "GitHub accepted the cancellation request", "https://github.com/zeroae/example/actions/runs/24")
+			excludes(t, got.err, "exit 130", "no result", "output may be incomplete")
+			if r.remote("for-each-ref", "refs/heads/offload/") == "" {
+				t.Fatal("deleted the active Offload branch")
+			}
+		})
+	}
 }
