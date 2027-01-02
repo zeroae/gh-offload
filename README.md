@@ -38,11 +38,32 @@ gh offload -- sh -c 'exit 7'
 echo "$?"
 ```
 
-The default runner uses Fargate Spot with 4 vCPUs and your workstation's
-architecture. The job limit is 110 minutes. When the run ends, the command's
-combined output goes to stdout. Progress, the GitHub run address and the
-result go to stderr. The exit code belongs to the command. If there is no
-result, the extension returns 125 and explains why on the last line.
+When the run ends, the command's combined output goes to stdout. Progress,
+the GitHub run address and the result go to stderr. The extension returns
+the command's exit code. If there is no result, it returns 125 and explains
+why on the last line.
 
 Use `gh offload --help` for Snapshot checks and file exceptions. Keep
 secrets out of arguments and `--env` values. Both go into the workflow.
+
+## Choose a runner and time limit
+
+The default is Fargate Spot with 4 vCPUs and your workstation's architecture.
+For a command that starts Docker containers, use EC2 Spot. For example,
+
+```sh
+gh offload --capacity spot -- docker run --rm public.ecr.aws/docker/library/alpine:latest echo hello
+```
+
+For On-Demand capacity, choose `--capacity fargate` for Fargate or
+`--capacity ondemand` for EC2 with Docker. Set `--cpu` to 2, 4, 8 or 16
+and `--arch` to `x64` or `arm64`. Each flag changes only its own setting.
+
+```sh
+gh offload --cpu 8 --arch x64 --timeout 25 -- go test ./...
+```
+
+The job limit includes checkout. It defaults to 110 minutes. Set
+`--timeout` to a whole number from 1 to 110 to change it. A timeout
+returns 124 and the last line on stderr says `timed out`. If the command
+itself returns 124 or 125, that line says `exit 124` or `exit 125`.
