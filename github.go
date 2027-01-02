@@ -289,7 +289,8 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 			}
 			res.Body.Close()
 		} else if errors.Is(err, errGHAuth) {
-			return nil, errGHAuth
+			err = errGHAuth
+			retry = path != "" // Fail fast only on the initial repository check.
 		} else {
 			err = fmt.Errorf("network error")
 		}
