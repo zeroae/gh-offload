@@ -285,7 +285,7 @@ func TestStagedNestedRepositoryIsNotASubmodule(t *testing.T) {
 func (r *repo) userState() map[string]string {
 	r.t.Helper()
 	state := map[string]string{
-		"branch": r.git("symbolic-ref", "HEAD"),
+		"branch": r.git("rev-parse", "--abbrev-ref", "HEAD"),
 		"HEAD":   r.git("rev-parse", "HEAD"),
 		"stash":  r.git("stash", "list", "--format=%H"),
 		"refs":   r.git("for-each-ref"),
@@ -296,7 +296,14 @@ func (r *repo) userState() map[string]string {
 		if name == "" || strings.HasSuffix(name, "/") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(r.dir, name))
+		path := name
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(r.dir, path)
+		}
+		if info, err := os.Lstat(path); err == nil && info.IsDir() {
+			continue // Gitlinks have a separate working tree.
+		}
+		data, err := os.ReadFile(path)
 		if os.IsNotExist(err) {
 			continue
 		}

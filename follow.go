@@ -79,6 +79,11 @@ func (f *follower) result(p job) (int, error) {
 	for _, s := range p.Steps {
 		if s.Name != "offload" {
 			if s.Conclusion == "failure" {
+				if s.Name == "submodules" {
+					if err := f.printStepLog(f.stderr, p.ID, s); err != nil {
+						fmt.Fprintln(f.stderr, "  cannot show Git's error:", err)
+					}
+				}
 				return 125, fmt.Errorf("command did not start because %s failed", s.Name)
 			}
 			continue
@@ -89,11 +94,7 @@ func (f *follower) result(p job) (int, error) {
 		if s.Conclusion == "skipped" || !timedOut && s.Conclusion != "success" && s.Conclusion != "failure" {
 			break
 		}
-		log, err := f.api.stepLog(p.ID, s.Number, f.clock)
-		if err == nil {
-			defer log.Close()
-			err = printLog(f.stdout, log, s.Conclusion != "success")
-		}
+		err := f.printStepLog(f.stdout, p.ID, s)
 		if timedOut {
 			if err != nil {
 				fmt.Fprintln(f.stderr, " ", err)
@@ -109,6 +110,15 @@ func (f *follower) result(p job) (int, error) {
 		return f.exitCode(p.ID)
 	}
 	return 125, fmt.Errorf("command did not finish")
+}
+
+func (f *follower) printStepLog(w io.Writer, id int64, step jobStep) error {
+	log, err := f.api.stepLog(id, step.Number, f.clock)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	return printLog(w, log, step.Conclusion != "success")
 }
 
 var exitMessage = regexp.MustCompile(`^Process completed with exit code ([0-9]+)\.$`)
