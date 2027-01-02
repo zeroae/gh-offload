@@ -59,15 +59,18 @@ func TestTransientWindowFailuresResumeDuringThePiece(t *testing.T) {
 	}}
 	var out, stderr bytes.Buffer
 	var resume, shown time.Time
-	pollFailed := false
+	failedPolls := 0
 	reads := 0
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		now := w.clock.Now()
 		if now.Before(resume) {
 			t.Fatalf("request before Retry-After elapsed at %s", now.Sub(w.start))
 		}
-		if !pollFailed && strings.HasSuffix(req.URL.Path, "/24/jobs") && now.Sub(w.start) >= 8*time.Second {
-			pollFailed = true
+		if failedPolls < 2 && strings.HasSuffix(req.URL.Path, "/24/jobs") && now.Sub(w.start) >= 8*time.Second {
+			failedPolls++
+			if failedPolls == 1 {
+				return response(200, `{"jobs":[{"id":99,"status":"completed"}`), nil
+			}
 			return response(503, ""), nil
 		}
 		if strings.HasSuffix(req.URL.Path, "/steps/5/logs") {
@@ -97,7 +100,7 @@ func TestTransientWindowFailuresResumeDuringThePiece(t *testing.T) {
 		}
 	}}
 	code := run([]string{"--", "./test"}, r.dir, &out, &stderr, transport, clock)
-	if !pollFailed || reads != 5 || shown.Before(resume) || shown.After(resume.Add(3*time.Second)) ||
+	if failedPolls != 2 || reads != 5 || shown.Before(resume) || shown.After(resume.Add(3*time.Second)) ||
 		code != 0 || out.String() != "same\nsame\ndone\n" {
 		t.Fatalf("after %d attempts, resumed at %s, got %d, stdout %q, stderr %q", reads, shown.Sub(w.start), code, out.String(), stderr.String())
 	}

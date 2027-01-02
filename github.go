@@ -217,6 +217,11 @@ func (api *github) readJSON(path string, target any, budget time.Duration) error
 	_, err := api.read(api.client, path, budget, func(body io.Reader) error {
 		var err error
 		data, err = io.ReadAll(body)
+		// A truncated response can end with ordinary EOF. Retry before
+		// decoding into the caller's state.
+		if err == nil && !json.Valid(data) {
+			return errors.New("invalid JSON response")
+		}
 		return err
 	})
 	if err != nil {
