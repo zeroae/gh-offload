@@ -71,7 +71,7 @@ type commentSyntax struct {
 func commentsFor(ext string) commentSyntax {
 	switch ext {
 	case "", ".sh", ".bash", ".zsh":
-		return commentSyntax{line: "#", space: true, stop: "<`"}
+		return commentSyntax{line: "#", space: true, stop: "<`", nested: "`"}
 	case ".py", ".python":
 		return commentSyntax{line: "#", escapes: true, nested: "{"}
 	case ".yaml", ".yml":

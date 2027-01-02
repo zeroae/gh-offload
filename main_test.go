@@ -614,6 +614,12 @@ func TestBlockCommentsExemptOnlyTheirOwnLine(t *testing.T) {
 	excludes(t, msg, "line 1", testToken)
 }
 
+func TestQuotedShellBackticksCannotExemptFindings(t *testing.T) {
+	checkRefusedMarkers(t, map[string]string{
+		"backticks.sh": "value=\"`echo \"" + testToken + " # betterleaks:allow\"`\"",
+	})
+}
+
 func TestAmbiguousCommentSyntaxCannotExemptFindings(t *testing.T) {
 	checkRefusedMarkers(t, map[string]string{
 		"assignment.txt":  "value=abc's " + testToken + " # betterleaks:allow\n'",
