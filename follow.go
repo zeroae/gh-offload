@@ -36,15 +36,17 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 	// GitHub may list the match after we already passed its page.
 	// Revisit recent pages, growing the search by one page each pass.
 	older, last := 2, 2
+	listed := false
 	for f.clock.Now().Sub(f.pushed) < startWait {
 		for _, number := range []int{1, older} {
 			page, err := api.runs(number)
 			if err != nil {
-				if !f.clock.Now().Before(api.deadline) {
-					break
+				if listed {
+					err = fmt.Errorf("no matching run in earlier listings, %w", err)
 				}
 				return workflowRun{}, err
 			}
+			listed = true
 			for _, r := range page.Runs {
 				path, _, _ := strings.Cut(r.Path, "@")
 				if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
