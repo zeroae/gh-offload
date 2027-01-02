@@ -103,13 +103,26 @@ func TestRunnerKeepsBashErrexit(t *testing.T) {
 }
 
 func TestRunnerDrainsOutputWithoutWaitingForAnInheritedPipe(t *testing.T) {
-	steps := pushedSteps(t, "sh", "-c", `(sleep 0.1; echo late; sleep 9) & echo done; exit 3`)
+	// Keep stdout open until the test releases the writer on fd 3.
+	// The read timeout only breaks a deadlock if capture waits for EOF.
+	steps := pushedSteps(t, "bash", "-c", `echo done
+(sleep 0.1; echo late; read -r -t 60 release <&3) &
+exit 3`)
 	dir := t.TempDir()
 	cmd := shellStep(t, dir, steps[1].Run+"\n"+steps[2].Run)
-	start := time.Now()
+	hold, release, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release.Close()
+	cmd.ExtraFiles = []*os.File{hold}
 	out, err := cmd.CombinedOutput()
-	if elapsed := time.Since(start); elapsed > 7*time.Second || cmd.ProcessState.ExitCode() != 3 || string(out) != "done\nlate\n" {
-		t.Fatalf("after %s got %q (%v)", elapsed, out, err)
+	hold.Close() // Only the descendant can still be reading.
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 3 || string(out) != "done\nlate\n" {
+		t.Fatalf("got %q (%v)", out, err)
+	}
+	if _, err := release.WriteString("release\n"); err != nil {
+		t.Fatalf("writer did not outlive capture: %v", err)
 	}
 	if tail, err := shellStep(t, dir, steps[3].Run).CombinedOutput(); err != nil || !bytes.Contains(tail, out) {
 		t.Fatalf("replay: %q (%v)", tail, err)
