@@ -163,7 +163,8 @@ func (f *follower) commandLog(id int64, command jobStep) (fill func(*outputPosit
 					if err := f.api.ctx.Err(); err != nil {
 						return err
 					}
-					if logErr != nil || until != nil && f.position.records < until.records {
+					if logErr != nil || index.ordinary() < f.position.ordinary() ||
+						until != nil && f.position.records < until.records {
 						fmt.Fprintln(f.stderr, "  output may be incomplete: cannot recover missing lines from the command step log")
 					}
 					break

@@ -447,12 +447,19 @@ func TestMissingCommandMetadataCannotTurnAWindowNamedOffloadIntoSuccess(t *testi
 }
 
 func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
+	const tail = "before cancellation\n"
+	// The command log omits add-mask but keeps the suspended debug command.
+	const first = "::stop-commands::***\n::debug::literal\n::***::\nfirst\n"
+	const shown = "::add-mask::***\n" + first + "second\n"
 	for _, tc := range []struct {
-		name, body, conclusion, prefix string
+		name, body, conclusion, command, want string
+		warn                                  bool
 	}{
-		{"all skipped", "", "", ""},
-		{"between windows", windowAt(0, stamp+"shown\n"), "success", "shown\n"},
-		{"before stop marker", stamp + "##[endgroup]\n" + stamp + "##[error]The operation was canceled.\n", "cancelled", ""},
+		{"all skipped", "", "", stamp + tail, tail, false},
+		{"between windows", windowAt(0, stamp+"shown\n"), "success", "shown\n" + stamp + tail, "shown\n" + tail, false},
+		{"before stop marker", stamp + "##[endgroup]\n" + stamp + "##[error]The operation was canceled.\n", "cancelled", stamp + tail, tail, false},
+		{"short command log", windowAt(0, shown), "success", first, shown, true},
+		{"matching command log", windowAt(0, shown), "success", first + "second\n", shown, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRepo(t)
@@ -463,16 +470,21 @@ func TestSkippedWindowsAloneDoNotProveFullCoverage(t *testing.T) {
 			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 				switch {
 				case strings.HasSuffix(req.URL.Path, "/steps/4/logs"):
-					return response(200, tc.prefix+stamp+"before cancellation\n"+stamp+"##[error]The operation was canceled.\n"), nil
+					return response(200, tc.command+stamp+"##[error]The operation was canceled.\n"), nil
 				case strings.HasSuffix(req.URL.Path, "/annotations"):
 					return response(200, `[{"annotation_level":"failure","message":"The run was canceled by @example."}]`), nil
 				}
 				return w.RoundTrip(req)
 			})
 			got := invoke(r.dir, transport, w.clock, "--", "./test")
-			if elapsed := w.clock.Now().Sub(w.start); elapsed > 18*time.Second || got.code != 130 || got.out != tc.prefix+"before cancellation\n" {
+			if elapsed := w.clock.Now().Sub(w.start); elapsed > 18*time.Second || got.code != 130 || got.out != tc.want {
 				t.Fatalf("after %s got %+v", elapsed, got)
 			}
+			if strings.Contains(got.err, "output may be incomplete") != tc.warn {
+				t.Errorf("want incomplete output warning %t, got %q", tc.warn, got.err)
+			}
+			lines := strings.Split(strings.TrimSpace(got.err), "\n")
+			contains(t, lines[len(lines)-1], "cancelled on GitHub (130)")
 		})
 	}
 }
