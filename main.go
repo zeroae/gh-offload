@@ -228,6 +228,7 @@ history stays local. The command leaves your branch, index and files alone.
 New or changed files over 10 MB or with likely secrets stop the push.
 A betterleaks:allow comment exempts its line. Git LFS files always stop it.
 Arguments and environment values go into .github/workflows/gh-offload.yml.
+Use UTF-8 and choose variable names that differ by more than case.
 Use --allow on that path only for a false alarm. Never send credentials.
 
 The runner gets checked-out submodules at their local commits, including

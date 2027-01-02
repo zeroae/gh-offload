@@ -567,3 +567,10 @@ func TestMalformedGitmodulesDoesNotHideOtherRefusals(t *testing.T) {
 	msg := r.refused("--", "true")
 	contains(t, msg, ".gitmodules", "submodule configuration", "--allow .env")
 }
+
+func TestWorkflowRefusesInputsItCannotRepresent(t *testing.T) {
+	r := newRepo(t)
+	msg := r.refused("--env", "proxy=first", "--env", "PROXY=second", "--env", "NAME=caf\xe9", "--", "echo", "caf\xe9")
+	contains(t, msg, "--env", "proxy", "PROXY", "case", "UTF-8", "NAME", "argument 2")
+	excludes(t, msg, "first", "second", "caf")
+}

@@ -52,7 +52,16 @@ func (g gitRepo) snapshot(o options) (snapshot, []string, error) {
 	if len(paths) > 0 {
 		modules, problems = g.checkSubmodules(".", "")
 	}
-	workflow, limits, err := o.workflow(strings.TrimSuffix(prefix, "/"), modules)
+	dir := strings.TrimSuffix(prefix, "/")
+	var createDir bool
+	if dir != "" {
+		files, err := g.git("ls-files", "-z", "--", ":(top,literal)"+dir)
+		if err != nil {
+			return snapshot{}, problems, err
+		}
+		createDir = files == ""
+	}
+	workflow, limits, err := o.workflow(dir, createDir, modules)
 	problems = append(problems, limits...)
 	if err != nil {
 		return snapshot{}, problems, err

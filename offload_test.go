@@ -643,3 +643,44 @@ func TestSparseCheckoutIncludesUntrackedFilesOutsideTheCone(t *testing.T) {
 	}
 	r.checkUserState(before)
 }
+
+func TestIgnoredOnlyWorkingDirectoryExistsOnRunner(t *testing.T) {
+	r := newRepo(t)
+	const dir = "build/sub folder"
+	r.write(".gitignore", "build/\n")
+	r.write(dir+"/cache", "ignored")
+	a := newActions(r)
+	got := invoke(filepath.Join(r.dir, dir), a, a.clock, "--", "pwd")
+	if got.code != 0 {
+		t.Fatalf("got %+v", got)
+	}
+	runner := t.TempDir()
+	git(t, runner, "clone", "-q", r.bare, ".")
+	git(t, runner, "checkout", "-q", a.sha)
+	var workflow struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Run, Name string
+				Dir       string `json:"working-directory"`
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(r.remote("show", a.sha+":.github/workflows/gh-offload.yml")), &workflow); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range workflow.Jobs["piece"].Steps {
+		cmd := exec.Command("bash", "-e", "-c", step.Run)
+		cmd.Dir = filepath.Join(runner, step.Dir)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if step.Name == "offload" {
+			if !strings.HasSuffix(string(out), "/"+dir+"\n") {
+				t.Fatalf("wrong directory %q", out)
+			}
+			return
+		}
+	}
+	t.Fatal("no command step")
+}
