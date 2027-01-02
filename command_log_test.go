@@ -94,14 +94,17 @@ bash "$d/show-window" 0`)
 
 func TestCannotAlignWorkflowCommandLogKeepsLaterWindows(t *testing.T) {
 	// A failure installing the matcher adds diagnostics to the command log.
-	const prefix = "::add-matcher::matcher.json\none\n"
-	const log = "##[error]Unable to process command '::add-matcher::matcher.json' successfully.\none\ntwo\nlater\n"
+	const matcher = "::add-matcher::matcher.json\n"
+	const diagnostic = "##[error]Unable to process command '::add-matcher::matcher.json' successfully.\n"
 	later := strings.Replace(windowAt(3, "later"), "offload-from 3", "offload-from 3 1", 1)
-	got := followWorkflowOutput(t, 7, log, windowAt(0, prefix), "", later)
-	if got.code != 7 || got.out != prefix+"later" {
-		t.Fatalf("got %+v", got)
+	for _, prefix := range []string{matcher + "one\n", "one\n" + matcher} {
+		log := strings.Replace(prefix, matcher, diagnostic, 1) + "two\nlater\n"
+		got := followWorkflowOutput(t, 7, log, windowAt(0, prefix), "", later)
+		if got.code != 7 || got.out != prefix+"later" {
+			t.Fatalf("got %+v", got)
+		}
+		contains(t, got.err, "output may be incomplete", "exit 7 after")
 	}
-	contains(t, got.err, "output may be incomplete", "exit 7 after")
 }
 
 func TestLiteralWorkflowCommandInMissingWindow(t *testing.T) {

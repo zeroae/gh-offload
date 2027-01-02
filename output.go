@@ -176,17 +176,22 @@ func (f *follower) commandLog(id int64, command jobStep) (fill func(*outputPosit
 			if until != nil && index.after(*until) {
 				break
 			}
-			if index.after(f.position.outputPosition) {
-				if err := f.writeOutput([]byte(pending)); err != nil {
-					return err
-				}
-			} else if f.position.commands > 0 && index.trailing == 0 &&
-				index.ordinary() == f.position.ordinary() &&
-				index.prefix.Sum64() != f.position.prefix.Sum64() {
+			// An error processing a command right at the boundary
+			// can follow an otherwise identical ordinary prefix.
+			unseen := index.after(f.position.outputPosition)
+			mismatch := f.position.commands > 0 && index.trailing == 0 &&
+				index.ordinary() == f.position.ordinary() && index.prefix.Sum64() != f.position.prefix.Sum64()
+			atCommand := f.position.trailing > 0 || until != nil && until.commands > f.position.commands
+			if mismatch || unseen && atCommand && strings.HasPrefix(pending, "##[error]Unable to process command") {
 				fmt.Fprintln(f.stderr, "  output may be incomplete: workflow commands left the command log out of alignment")
 				stop()
 				pending = ""
 				break
+			}
+			if unseen {
+				if err := f.writeOutput([]byte(pending)); err != nil {
+					return err
+				}
 			}
 			pending = ""
 		}
