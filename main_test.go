@@ -634,3 +634,35 @@ func TestAllowMarkerAnywhereInATrailingComment(t *testing.T) {
 	contains(t, msg, "blocked.txt")
 	excludes(t, msg, "fixture.", "notes.txt", testToken)
 }
+
+func TestOriginCheckFailsPromptly(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\necho diagnostic >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, tt := range []struct {
+		name      string
+		transport http.RoundTripper
+		wait      time.Duration
+	}{
+		{"signed out", ghTransport{}, 0},
+		{"offline", roundTrip(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("offline")
+		}), 3 * time.Second},
+		{"unavailable", roundTrip(func(*http.Request) (*http.Response, error) {
+			return response(503, ""), nil
+		}), 3 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			got := invoke(r.dir, tt.transport, a.clock, "--", "true")
+			if elapsed := a.clock.Now().Sub(a.start); got.code != 125 || got.out != "" || elapsed != tt.wait {
+				t.Fatalf("after %s, got %+v", elapsed, got)
+			}
+			contains(t, got.err, "cannot verify origin", "gh auth status")
+			excludes(t, got.err, "diagnostic")
+		})
+	}
+}

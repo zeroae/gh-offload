@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+var errGHAuth = errors.New("cannot get GitHub credentials. Check gh auth status")
 
 // The CLI owns the credential. Scripted transports never need a token.
 type ghTransport struct{}
@@ -25,7 +28,10 @@ func (ghTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	cmd.Env = append(cmd.Environ(), "GH_PROMPT_DISABLED=1")
 	token, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		if r.Context().Err() != nil {
+			return nil, r.Context().Err()
+		}
+		return nil, errGHAuth
 	}
 	req := r.Clone(r.Context())
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
@@ -113,7 +119,7 @@ func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, 
 		Private    bool
 		Visibility string
 	}
-	if api.get("", &info) != nil || !strings.EqualFold(info.FullName, api.repo) {
+	if _, err := api.read(api.client, "", &info, 3*time.Second); err != nil || !strings.EqualFold(info.FullName, api.repo) {
 		return nil, fmt.Errorf("cannot verify origin. Check the repository URL, network and gh auth status.")
 	}
 	if info.Visibility == "internal" {
@@ -188,8 +194,11 @@ func (b *logBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
+// After pushing, a brief outage should not lose the result of a long command.
+const followRetryBudget = 5 * time.Minute
+
 func (api *github) get(path string, target any) error {
-	_, err := api.read(api.client, path, target)
+	_, err := api.read(api.client, path, target, followRetryBudget)
 	return err
 }
 
@@ -216,13 +225,12 @@ func (api *github) wait(delay time.Duration) error {
 
 // Only retry GETs. Decode JSON after a complete read, and never replay
 // streamed log bytes once the caller has started printing them.
-func (api *github) read(client *http.Client, path string, target any) (io.ReadCloser, error) {
+func (api *github) read(client *http.Client, path string, target any, budget time.Duration) (io.ReadCloser, error) {
 	label := path
 	if target == nil {
 		label = "step log"
 	}
-	// A brief outage should not lose the result of a long command.
-	until := api.clock.Now().Add(5 * time.Minute)
+	until := api.clock.Now().Add(budget)
 	// An advisory history check can run out of time before GitHub's
 	// rate limit resets. The next poll must honor the remaining wait.
 	if api.retryAt.After(until) {
@@ -280,6 +288,8 @@ func (api *github) read(client *http.Client, path string, target any) (io.ReadCl
 				}
 			}
 			res.Body.Close()
+		} else if errors.Is(err, errGHAuth) {
+			return nil, errGHAuth
 		} else {
 			err = fmt.Errorf("network error")
 		}
@@ -344,5 +354,5 @@ func (api *github) stepLog(jobID int64, number int) (io.ReadCloser, error) {
 		return nil
 	}
 	path := fmt.Sprintf("actions/jobs/%d/steps/%d/logs", jobID, number)
-	return api.read(&client, path, nil)
+	return api.read(&client, path, nil, followRetryBudget)
 }
