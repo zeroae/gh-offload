@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -31,7 +33,8 @@ func (g gitRepo) command(args ...string) *exec.Cmd {
 	}
 	cmd := exec.CommandContext(g.ctx, "git", append(settings, args...)...)
 	cmd.Dir = g.dir
-	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=false", "SSH_ASKPASS_REQUIRE=never", "GIT_SSH_COMMAND=ssh -o BatchMode=yes", "LC_ALL=C")
 	if g.index != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+g.index)
 	}
@@ -45,10 +48,25 @@ func (g gitRepo) input(data string, args ...string) (string, error) {
 	cmd.Stdin = strings.NewReader(data)
 	out, err := cmd.Output()
 	if err != nil {
+		// Never echo stderr. It can include credentials and filter output.
+		var exit *exec.ExitError
+		if args[0] == "add" && errors.As(err, &exit) {
+			for line := range strings.Lines(string(exit.Stderr)) {
+				match := addFailure.FindStringSubmatch(line)
+				if match == nil || !filepath.IsLocal(match[1]) || strings.Contains(match[1], "://") {
+					continue
+				}
+				if _, statErr := os.Lstat(filepath.Join(g.dir, match[1])); statErr == nil {
+					return "", fmt.Errorf("git add failed for %q: %s. Check file permissions and Git filters", match[1], match[2])
+				}
+			}
+		}
 		return "", fmt.Errorf("git %s failed: %w", args[0], err)
 	}
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
+
+var addFailure = regexp.MustCompile(`^(?:error: open|fatal:) '?([^']+?)'?: (Permission denied|clean filter|Input/output error)`)
 
 // With several tips, merge-base compares HEAD with a hypothetical merge of
 // those tips. A newer commit held only by another remote cannot qualify.
@@ -137,13 +155,15 @@ func (g gitRepo) send(s snapshot, url, id string, command []string) (string, err
 
 var missingWorkflowScope = regexp.MustCompile("(?i)without [`'\"]?workflow[`'\"]? scope")
 
+func pushRemote(url string) string { return "remote." + url + ".url=" + url }
+
 // An empty expected object means the branch must not already exist.
 func (g gitRepo) push(url, id, sha, expected string) error {
 	ref := "refs/heads/offload/" + id
 	// Since Git 2.56 a URL push can borrow origin's fetch refspec and
 	// update local refs. Give the URL its own command-only remote with
 	// no fetch refspec, both when creating and when deleting the branch.
-	cmd := g.command("-c", "remote."+url+".url="+url,
+	cmd := g.command("-c", pushRemote(url),
 		"push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
 		"--force-with-lease="+ref+":"+expected, url, sha+":"+ref)
 	// Start still checks the interrupt context. Once the push starts,
@@ -153,11 +173,16 @@ func (g gitRepo) push(url, id, sha, expected string) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	_, err := cmd.Output()
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && missingWorkflowScope.Match(exit.Stderr) {
-		return errors.New("GitHub refused the push without workflow scope. Run gh auth refresh -s workflow")
+	if errors.As(err, &exit) {
+		if missingWorkflowScope.Match(exit.Stderr) {
+			return errors.New("GitHub refused the push without workflow scope. Run gh auth refresh -s workflow")
+		}
+		if strings.Contains(string(exit.Stderr), "rejected") {
+			return fmt.Errorf("origin rejected %s. Check branch rules and push permissions", ref)
+		}
 	}
 	if err != nil {
-		return fmt.Errorf("git push failed: %w", err)
+		return fmt.Errorf("git push to origin failed for %s. Check network, credentials and write access", ref)
 	}
 	return nil
 }

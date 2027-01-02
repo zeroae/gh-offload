@@ -341,3 +341,14 @@ func TestRunnerHistoryIncludesLargeWorkflowsAndHandlesMissingJobs(t *testing.T) 
 		})
 	}
 }
+
+func TestRejectedPushReportsRemedyWithoutRemoteDetails(t *testing.T) {
+	r := newRepo(t)
+	hook := filepath.Join(r.bare, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho private-detail >&2\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
+	contains(t, got.err, "origin", "rejected", "rules")
+	excludes(t, got.err, "private-detail", r.bare, originURL)
+}

@@ -485,3 +485,57 @@ func TestSplitIndexStaysIntact(t *testing.T) {
 		t.Error("changed the shared index files")
 	}
 }
+
+func TestOriginRewritesMustKeepTheSameRepository(t *testing.T) {
+	for _, rewrite := range []string{"insteadOf", "pushInsteadOf"} {
+		t.Run(rewrite, func(t *testing.T) {
+			r := newRepo(t)
+			r.git("config", "--unset", "url."+r.bare+".insteadOf")
+			r.git("config", "url.git@github.com:zeroae/other.git."+rewrite, originURL)
+			msg := r.refused("--", "true")
+			contains(t, msg, "origin", "push URL", "private zeroae")
+			excludes(t, msg, "other.git")
+		})
+	}
+	r := newRepo(t)
+	r.git("config", "--unset", "url."+r.bare+".insteadOf")
+	r.git("config", "url.git@github.com:zeroae/example.git.insteadOf", originURL)
+	r.write(".env", "")
+	msg := r.refused("--", "true")
+	contains(t, msg, "--allow .env")
+	excludes(t, msg, "origin")
+}
+
+func TestSSHPushCannotPrompt(t *testing.T) {
+	r := newRepo(t)
+	r.git("remote", "set-url", "origin", "git@github.com:zeroae/example.git")
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(`#!/bin/sh
+case "$*:$GIT_ASKPASS:$SSH_ASKPASS_REQUIRE" in
+  *BatchMode=yes*:false:never) touch "$HOME/batch" ;;
+esac
+exit 1
+`), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", bin)
+	t.Setenv("GIT_SSH_COMMAND", "ssh")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "ssh")
+	t.Setenv("GIT_ASKPASS", "echo")
+	got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
+	if _, err := os.Stat(filepath.Join(bin, "batch")); err != nil || got.code != 125 {
+		t.Fatalf("expected noninteractive SSH failure, got %+v", got)
+	}
+}
+
+func TestGitFailureNamesFileWithoutEchoingFilterOutput(t *testing.T) {
+	r := newRepo(t)
+	r.write(".gitattributes", "broken filter=test\n")
+	r.write("broken", "local")
+	r.git("config", "filter.test.clean", "echo private-detail >&2; exit 1")
+	r.git("config", "filter.test.required", "true")
+	msg := r.refused("--", "true")
+	contains(t, msg, "broken", "clean filter", "Check")
+	excludes(t, msg, "private-detail")
+}

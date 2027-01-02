@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -39,6 +40,36 @@ type github struct {
 
 var originPattern = regexp.MustCompile(`(?i)^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?$`)
 
+// Ask Git to apply both insteadOf and pushInsteadOf, including the
+// command-only remote used for URL pushes. Never feed the expanded URL
+// back to Git, which could rewrite it a second time.
+func (g gitRepo) checkPushURL(url, repo string) error {
+	const problem = "origin has a different push URL. Check Git URL rewrites and set origin to the same private zeroae repository on github.com."
+	actual, err := g.git("remote", "get-url", "--push", "--all", "origin")
+	if err != nil || strings.ContainsAny(actual, "\n\r") {
+		return fmt.Errorf(problem)
+	}
+	// Older Git versions omit command-only remotes from get-url.
+	list, err := g.git("-c", pushRemote(url), "remote", "-v")
+	if err != nil || strings.Count(list, url+"\t"+actual+" (push)") != 1 || strings.Count(list, url+"\t") != 2 {
+		return fmt.Errorf(problem)
+	}
+	if m := originPattern.FindStringSubmatch(actual); m != nil && strings.EqualFold(m[1], repo) {
+		return nil
+	}
+	// Allow a local bare mirror reached via insteadOf. A push-only
+	// redirect or a different network destination cannot qualify.
+	if filepath.IsAbs(actual) && !strings.HasPrefix(actual, "//") {
+		fetch, err := g.git("remote", "get-url", "origin")
+		if err == nil && fetch == actual {
+			if bare, err := g.git("--git-dir="+actual, "rev-parse", "--is-bare-repository"); err == nil && bare == "true" {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf(problem)
+}
+
 func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 	const remedy = "Set origin to a private zeroae repository on github.com."
 	// Read the configured GitHub URL before Git applies insteadOf.
@@ -56,6 +87,9 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 			return nil, fmt.Errorf("origin has a different push URL. %s", remedy)
 		}
 		url = pushURL
+	}
+	if err := g.checkPushURL(url, match[1]); err != nil {
+		return nil, err
 	}
 	api := &github{ctx: g.ctx, repo: match[1], pushURL: url, client: &http.Client{
 		Transport: transport, Timeout: 30 * time.Second,
