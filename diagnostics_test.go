@@ -1,0 +1,343 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPushWithoutWorkflowScopeExplainsHowToRefresh(t *testing.T) {
+	r := newRepo(t)
+	hook := filepath.Join(r.bare, "hooks", "pre-receive")
+	body := "#!/bin/sh\necho 'refusing to allow an OAuth App to create or update workflow `.github/workflows/gh-offload.yml` without `workflow` scope' >&2\nexit 1\n"
+	if err := os.WriteFile(hook, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	got := invoke(r.dir, r.transport, &testClock{}, "--", "true")
+	if got.code != 125 || got.out != "" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+		t.Fatalf("refused push, got %+v", got)
+	}
+	contains(t, strings.TrimSpace(got.err), "no result", "workflow", "gh auth refresh -s workflow")
+}
+
+func TestMissingRunTimesOutTwoMinutesAfterPush(t *testing.T) {
+	r := newRepo(t)
+	a := newActions(r)
+	var pushed time.Time
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/repos/zeroae/example":
+			a.clock.Sleep(45 * time.Second)
+			return r.transport.RoundTrip(req)
+		case "/repos/zeroae/example/actions/runs":
+			if pushed.IsZero() {
+				pushed = a.clock.Now()
+				ref := r.remote("for-each-ref", "--format=%(refname:short)", "refs/heads/offload/")
+				a.sha = r.remote("rev-parse", ref)
+			}
+			if a.clock.Now().Sub(pushed) > 2*time.Minute {
+				t.Fatal("still searching after two minutes")
+			}
+			return response(200, fmt.Sprintf(`{"workflow_runs":[
+				{"id":21,"head_sha":"other","event":"push","path":".github/workflows/gh-offload.yml"},
+				{"id":22,"head_sha":%[1]q,"event":"push","path":"another.yml"},
+				{"id":23,"head_sha":%[1]q,"event":"workflow_dispatch","path":".github/workflows/gh-offload.yml"}]}`, a.sha)), nil
+		}
+		t.Fatalf("unexpected request %s", req.URL)
+		return nil, nil
+	})
+	got := invoke(r.dir, transport, a.clock, "--", "true")
+	if got.code != 125 || got.out != "" || a.clock.Now().Sub(pushed) != 2*time.Minute {
+		t.Fatalf("after %s, got %+v", a.clock.Now().Sub(pushed), got)
+	}
+	lines := strings.Split(strings.TrimSpace(got.err), "\n")
+	contains(t, lines[len(lines)-1], "no result", "no matching run", "2 minutes", "Actions", "disabled", "limit")
+	excludes(t, got.err, "Ctrl-C", "started after")
+}
+
+func TestWorkflowWithNoJobsReportsRejection(t *testing.T) {
+	for _, tt := range []struct{ name, checks, want string }{
+		{"annotation", `{"check_runs":[{"id":48,"output":{"annotations_count":1}}]}`, "Line 12: Unexpected value."},
+		{"summary", `{"check_runs":[{"id":48,"output":{"summary":"Invalid workflow file"}}]}`, "Invalid workflow file"},
+		{"no details", `{"check_runs":[]}`, "before creating any jobs"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			a := newActions(r)
+			transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/repos/zeroae/example/actions/runs/24":
+					return response(200, `{"id":24,"status":"completed","conclusion":"failure","check_suite_id":75}`), nil
+				case "/repos/zeroae/example/actions/runs/24/jobs":
+					return response(200, `{"total_count":0,"jobs":[]}`), nil
+				case "/repos/zeroae/example/check-suites/75/check-runs":
+					return response(200, tt.checks), nil
+				case "/repos/zeroae/example/check-runs/48/annotations":
+					return response(200, `[{"message":"The workflow is not valid.\nLine 12: Unexpected value."}]`), nil
+				}
+				return a.RoundTrip(req)
+			})
+			got := invoke(r.dir, transport, a.clock, "--", "true")
+			if got.code != 125 || got.out != "" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+				t.Fatalf("completed without jobs, got %+v", got)
+			}
+			contains(t, got.err, "https://github.com/zeroae/example/actions/runs/24")
+			lines := strings.Split(strings.TrimSpace(got.err), "\n")
+			contains(t, lines[len(lines)-1], "no result", "GitHub rejected the workflow", tt.want)
+		})
+	}
+}
+
+// Show the run after 2s. GitHub can set started_at even for a queued job.
+type queuedRun struct {
+	*actions
+	wait time.Duration
+}
+
+func (q *queuedRun) RoundTrip(req *http.Request) (*http.Response, error) {
+	elapsed := q.clock.Now().Sub(q.start)
+	if elapsed > q.wait+time.Minute {
+		q.r.t.Fatal("still following after completion")
+	}
+	status := "queued"
+	if elapsed >= q.wait+10*time.Second {
+		status = "completed"
+	} else if elapsed >= q.wait {
+		status = "in_progress"
+	}
+	switch strings.TrimPrefix(req.URL.Path, "/repos/zeroae/example") {
+	case "":
+		return q.r.transport.RoundTrip(req)
+	case "/actions/runs":
+		if elapsed < 2*time.Second {
+			return response(200, `{"workflow_runs":[]}`), nil
+		}
+		q.ref = q.r.remote("for-each-ref", "--format=%(refname:short)", "refs/heads/offload/")
+		q.sha = q.r.remote("rev-parse", q.ref)
+		return response(200, fmt.Sprintf(`{"workflow_runs":[{"id":24,"workflow_id":8,"head_sha":%q,"event":"push",
+			"path":".github/workflows/gh-offload.yml","html_url":"https://github.com/zeroae/example/actions/runs/24","status":%q}]}`, q.sha, status)), nil
+	case "/actions/runs/24":
+		return response(200, fmt.Sprintf(`{"id":24,"workflow_id":8,"status":%q}`, status)), nil
+	case "/actions/runs/24/jobs":
+		if status == "queued" {
+			return response(200, fmt.Sprintf(`{"jobs":[{"id":56,"status":"queued","started_at":%q,
+				"labels":["self-hosted","ci-fargate-spot","ci-cpu-4","arm64","ci-job-24-1-piece-0"]}]}`, q.start.Format(time.RFC3339))), nil
+		}
+		return response(200, fmt.Sprintf(`{"jobs":[{"id":56,"status":%q,"runner_id":201,"started_at":%q,
+			"steps":[{"name":"offload","number":3,"conclusion":"success"}]}]}`, status, q.start.Add(q.wait).Format(time.RFC3339))), nil
+	case "/actions/jobs/56/steps/3/logs":
+		return response(200, "2027-01-15T08:13:00Z hello\n"), nil
+	}
+	q.r.t.Fatalf("unexpected request %s", req.URL)
+	return nil, nil
+}
+
+func TestQueuedPieceWarnsOnceThenStarts(t *testing.T) {
+	r := newRepo(t)
+	q := &queuedRun{actions: newActions(r), wait: 13 * time.Minute}
+	var out, stderr bytes.Buffer
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		elapsed := q.clock.Now().Sub(q.start)
+		if elapsed < 2*time.Minute {
+			excludes(t, stderr.String(), "Ctrl-C")
+		} else if elapsed > 2*time.Minute && !strings.Contains(stderr.String(), "Ctrl-C") {
+			t.Fatalf("still no warning after %s: %s", elapsed, stderr.String())
+		}
+		return q.RoundTrip(req)
+	})
+	code := run([]string{"--", "echo", "hello"}, r.dir, &out, &stderr, transport, q.clock)
+	if code != 0 || out.String() != "hello\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), stderr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("wanted one waiting line, got %q", stderr.String())
+	}
+	contains(t, lines[2], "https://github.com/zeroae/example/actions/runs/24")
+	contains(t, lines[3], "no other runs", "2 minutes", "budget", "full", "set up", "16 vCPUs", "On-Demand", "never", "Ctrl-C")
+	contains(t, lines[4], "started after 13m0s")
+	contains(t, lines[5], "exit 0 after")
+}
+
+func TestRunnerSetupHintChecksOtherWorkflowsInShortHistory(t *testing.T) {
+	for _, tt := range []struct {
+		name, job string
+		likely    bool
+	}{
+		{"other runners", `{"labels":["ubuntu-latest"],"runner_id":32}`, true},
+		{"requests our runners", `{"labels":["self-hosted","ci-spot","ci-cpu-8","x64"],"status":"queued"}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			q := &queuedRun{actions: newActions(r), wait: 3 * time.Minute}
+			history := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/repos/zeroae/example/actions/runs":
+					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+						return response(200, `{"total_count":3,"workflow_runs":[
+					{"id":24,"workflow_id":8,"event":"push","path":".github/workflows/gh-offload.yml"},
+					{"id":23,"event":"push","path":".github/workflows/ci.yml"},
+					{"id":22,"event":"pull_request","path":".github/workflows/test.yml"}]}`), nil
+					}
+				case "/repos/zeroae/example/actions/runs/23/jobs":
+					return response(200, `{"jobs":[{"labels":["self-hosted","arm64","other"],"runner_id":31}]}`), nil
+				case "/repos/zeroae/example/actions/runs/22/jobs":
+					return response(200, `{"jobs":[`+tt.job+`]}`), nil
+				}
+				return q.RoundTrip(req)
+			})
+			got := invoke(r.dir, history, q.clock, "--", "echo", "hello")
+			if got.code != 0 || got.out != "hello\n" {
+				t.Fatalf("got %+v", got)
+			}
+			contains(t, got.err, "set up", "Ctrl-C")
+			if tt.likely {
+				contains(t, got.err, "likely", "2 other runs", "no earlier Offload")
+			} else {
+				excludes(t, got.err, "likely")
+			}
+		})
+	}
+}
+
+func TestRunnerSetupHintChecksEarlierOffloadsBeyondRecentRuns(t *testing.T) {
+	for _, tt := range []struct{ name, earlierJob, want string }{
+		{"got a machine", `{"status":"completed","conclusion":"failure","runner_id":15}`, "earlier Offload got a machine"},
+		{"passed", `{"status":"completed","conclusion":"success","started_at":"2027-01-10T08:00:00Z"}`, "earlier Offload got a machine"},
+		{"never started", `{"status":"completed","conclusion":"cancelled","runner_id":0,"labels":["self-hosted","ci-spot"]}`, "likely"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newRepo(t)
+			q := &queuedRun{actions: newActions(r), wait: 3 * time.Minute}
+			recent := []string{`{"id":24,"workflow_id":8,"event":"push","path":".github/workflows/gh-offload.yml"}`}
+			for i := range 30 {
+				recent = append(recent, fmt.Sprintf(`{"id":%d,"workflow_id":9,"path":".github/workflows/tests.yml"}`, 100+i))
+			}
+			history := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/repos/zeroae/example/actions/runs":
+					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+						return response(200, `{"total_count":32,"workflow_runs":[`+strings.Join(recent, ",")+`]}`), nil
+					}
+				case "/repos/zeroae/example/actions/workflows/8/runs":
+					return response(200, `{"total_count":2,"workflow_runs":[{"id":24},{"id":10,"event":"push","path":".github/workflows/gh-offload.yml"}]}`), nil
+				case "/repos/zeroae/example/actions/runs/10/jobs":
+					return response(200, `{"jobs":[`+tt.earlierJob+`]}`), nil
+				default:
+					if strings.HasSuffix(req.URL.Path, "/jobs") && strings.Contains(req.URL.Path, "/runs/1") {
+						return response(200, `{"jobs":[{"labels":["ubuntu-latest"]}]}`), nil
+					}
+				}
+				return q.RoundTrip(req)
+			})
+			got := invoke(r.dir, history, q.clock, "--", "echo", "hello")
+			if got.code != 0 || got.out != "hello\n" {
+				t.Fatalf("got %+v", got)
+			}
+			contains(t, got.err, "set up", "Ctrl-C", tt.want)
+			if tt.want != "likely" {
+				excludes(t, got.err, "likely")
+			} else {
+				contains(t, got.err, "30 other runs")
+			}
+		})
+	}
+}
+
+func TestGitHubDropsQueuedJobAfter24Hours(t *testing.T) {
+	for _, jobs := range []string{
+		`{"jobs":[{"id":56,"status":"completed","conclusion":"cancelled","runner_id":0,"started_at":"2027-01-15T08:00:00Z","steps":[]}]}`,
+		`{"jobs":[]}`,
+	} {
+		r := newRepo(t)
+		q := &queuedRun{actions: newActions(r), wait: 24 * time.Hour}
+		transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+			elapsed := q.clock.Now().Sub(q.start)
+			if req.URL.Path == "/repos/zeroae/example/actions/runs/24" && elapsed >= 15*time.Minute {
+				q.clock.Sleep(24*time.Hour - elapsed)
+				return response(200, `{"id":24,"status":"completed","conclusion":"cancelled"}`), nil
+			}
+			if req.URL.Path == "/repos/zeroae/example/actions/runs/24/jobs" && elapsed >= 24*time.Hour {
+				return response(200, jobs), nil
+			}
+			return q.RoundTrip(req)
+		})
+		got := invoke(r.dir, transport, q.clock, "--", "true")
+		if got.code != 125 || got.out != "" || r.remote("for-each-ref", "refs/heads/offload/") != "" {
+			t.Fatalf("expired queue, got %+v", got)
+		}
+		lines := strings.Split(strings.TrimSpace(got.err), "\n")
+		contains(t, lines[len(lines)-1], "no result", "queued", "24 hours")
+		excludes(t, got.err, "started after", "exit 125", "rejected")
+	}
+}
+
+func TestHelpExplainsWaitingAndMissingResults(t *testing.T) {
+	got := invoke(t.TempDir(), nil, &testClock{}, "--help")
+	if got.code != 0 || got.err != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.out, "gh auth refresh -s workflow", "2 minutes", "no matching run", "without jobs",
+		"warns once", "Ctrl-C", "24 hours", "no result", "125")
+}
+
+func TestStartJustBeforeTwoMinutesThenCheckoutFails(t *testing.T) {
+	r := newRepo(t)
+	q := &queuedRun{actions: newActions(r), wait: 119 * time.Second}
+	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/24/jobs") && q.clock.Now().Sub(q.start) >= 129*time.Second {
+			return response(200, `{"jobs":[{"id":56,"status":"completed","conclusion":"failure","runner_id":201,
+				"steps":[{"name":"Run actions/checkout@v4","number":2,"conclusion":"failure"},
+				{"name":"offload","number":3,"conclusion":"skipped"}]}]}`), nil
+		}
+		return q.RoundTrip(req)
+	})
+	got := invoke(r.dir, transport, q.clock, "--", "true")
+	if got.code != 125 || got.out != "" {
+		t.Fatalf("got %+v", got)
+	}
+	contains(t, got.err, "started after 1m59s")
+	excludes(t, got.err, "Ctrl-C", "budget")
+	lines := strings.Split(strings.TrimSpace(got.err), "\n")
+	contains(t, lines[len(lines)-1], "no result", "checkout")
+}
+
+func TestRunnerHistoryIncludesLargeWorkflowsAndHandlesMissingJobs(t *testing.T) {
+	for _, status := range []int{200, 403} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			r := newRepo(t)
+			q := &queuedRun{actions: newActions(r), wait: 3 * time.Minute}
+			history := roundTrip(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/repos/zeroae/example/actions/runs":
+					if q.clock.Now().Sub(q.start) >= 2*time.Minute {
+						return response(200, `{"total_count":2,"workflow_runs":[{"id":24},{"id":23}]}`), nil
+					}
+				case "/repos/zeroae/example/actions/runs/23/jobs":
+					if req.URL.Query().Get("page") == "2" {
+						return response(status, `{"total_count":101,"jobs":[{"labels":["self-hosted","ci-fargate","ci-job-23-1-build"]}]}`), nil
+					}
+					other := strings.Repeat(`{"labels":["ubuntu-latest"]},`, 100)
+					return response(200, `{"total_count":101,"jobs":[`+strings.TrimSuffix(other, ",")+`]}`), nil
+				}
+				return q.RoundTrip(req)
+			})
+			got := invoke(r.dir, history, q.clock, "--", "echo", "hello")
+			if got.code != 0 || got.out != "hello\n" {
+				t.Fatalf("got %+v", got)
+			}
+			contains(t, got.err, "Ctrl-C", "set up")
+			excludes(t, got.err, "likely")
+			if status == 200 {
+				contains(t, got.err, "1 other run.")
+			} else {
+				contains(t, got.err, "Could not check")
+			}
+		})
+	}
+}

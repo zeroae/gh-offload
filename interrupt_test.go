@@ -53,7 +53,7 @@ func TestSignalCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 		at = ""
-	case "during discovery":
+	case "during discovery", "missing run":
 		at += "/actions/runs"
 	case "queued":
 		at += "/actions/runs/24/jobs"
@@ -73,6 +73,15 @@ func TestSignalCommand(t *testing.T) {
 	transport := roundTrip(func(req *http.Request) (*http.Response, error) {
 		if cancelled {
 			t.Fatalf("unexpected request after cancel: %s %s", req.Method, req.URL)
+		}
+		if scenario == "missing run" && req.URL.Path == at {
+			elapsed := a.clock.Now().Sub(a.start)
+			if elapsed > 2*time.Minute {
+				t.Fatal("Ctrl-C restarted the discovery deadline")
+			}
+			if elapsed < 119*time.Second || signalled {
+				return response(200, `{"workflow_runs":[]}`), nil
+			}
 		}
 		if !signalled && req.URL.Path == at {
 			signalled = true
@@ -106,11 +115,27 @@ func TestSignalCommand(t *testing.T) {
 		return a.RoundTrip(req)
 	})
 	code := run([]string{"--", "sleep", "60"}, r.dir, os.Stdout, os.Stderr, transport, a.clock)
-	if scenario != "before push" && !cancelled {
+	if scenario == "missing run" {
+		if cancelled || a.clock.Now().Sub(a.start) != 2*time.Minute {
+			t.Fatal("expected discovery to end at two minutes without sending a cancellation request")
+		}
+	} else if scenario != "before push" && !cancelled {
 		t.Fatal("no cancellation request")
 	}
 	if !t.Failed() {
 		os.Exit(code)
+	}
+}
+
+func TestCtrlCWithNoMatchingRunKeepsTheDiscoveryDeadline(t *testing.T) {
+	r := newRepo(t)
+	got := signalCommand(t, r, "missing run")
+	if got.code != 130 || got.out != "" {
+		t.Fatalf("Ctrl-C with no matching run, got %+v", got)
+	}
+	contains(t, got.err, "could not request cancellation", "no matching run")
+	if r.remote("for-each-ref", "refs/heads/offload/") == "" {
+		t.Error("removed the branch without finding a completed run")
 	}
 }
 

@@ -85,6 +85,8 @@ func destination(g gitRepo, transport http.RoundTripper) (*github, error) {
 
 type workflowRun struct {
 	ID                  int64
+	WorkflowID          int64  `json:"workflow_id"`
+	CheckSuiteID        int64  `json:"check_suite_id"`
 	HeadSHA             string `json:"head_sha"`
 	Event, Path, Status string
 	HTMLURL             string `json:"html_url"`
@@ -92,6 +94,9 @@ type workflowRun struct {
 
 type job struct {
 	ID                 int64
+	RunnerID           int64  `json:"runner_id"`
+	RunnerName         string `json:"runner_name"`
+	Labels             []string
 	Status, Conclusion string
 	StartedAt          time.Time `json:"started_at"`
 	Steps              []jobStep
@@ -129,10 +134,13 @@ func (api *github) get(path string, target any) error {
 	return json.NewDecoder(res.Body).Decode(target)
 }
 
+type runPage struct {
+	Runs  []workflowRun `json:"workflow_runs"`
+	Total int           `json:"total_count"`
+}
+
 func (api *github) runs() ([]workflowRun, error) {
-	var page struct {
-		Runs []workflowRun `json:"workflow_runs"`
-	}
+	var page runPage
 	err := api.get("actions/runs", &page)
 	return page.Runs, err
 }

@@ -12,12 +12,14 @@ import (
 )
 
 type follower struct {
-	api            *github
-	runID          int64
-	clock          clock
-	started        time.Time
-	stdout, stderr io.Writer
+	api             *github
+	runID           int64
+	clock           clock
+	started, pushed time.Time
+	stdout, stderr  io.Writer
 }
+
+const startWait = 2 * time.Minute
 
 // The plain list shows new runs sooner than the head_sha filter. Several
 // workflows can start on the same push.
@@ -35,7 +37,11 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 				return r, nil
 			}
 		}
-		if err := f.clock.Wait(f.api.ctx, time.Second); err != nil {
+		remaining := startWait - f.clock.Now().Sub(f.pushed)
+		if remaining <= 0 {
+			return workflowRun{}, fmt.Errorf("no matching run within 2 minutes of the push. Actions may be disabled or GitHub may have reached its workflow run limit")
+		}
+		if err := f.clock.Wait(f.api.ctx, min(time.Second, remaining)); err != nil {
 			return workflowRun{}, err
 		}
 	}
@@ -46,7 +52,7 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 	if err != nil {
 		return 125, err
 	}
-	started := false
+	var queued, started, warned bool
 	for {
 		done := run.Status == "completed"
 		if done {
@@ -58,19 +64,39 @@ func (f *follower) follow(sha string, cleanup func()) (int, error) {
 				return 125, err
 			}
 			for _, p := range pieces {
-				if !started && !p.StartedAt.IsZero() && (p.Status == "in_progress" || p.Status == "completed") {
-					fmt.Fprintf(f.stderr, "  started after %s\n", max(0, p.StartedAt.Sub(f.started).Round(time.Second)))
+				queued = queued || p.Status == "queued"
+				if !started && p.gotMachine() {
+					at := p.StartedAt
+					if at.IsZero() {
+						at = f.clock.Now()
+					}
+					fmt.Fprintf(f.stderr, "  started after %s\n", max(0, at.Sub(f.started).Round(time.Second)))
 					started = true
 				}
 			}
 			if done {
+				if queued && !started && f.clock.Now().Sub(f.pushed) >= 24*time.Hour {
+					return 125, fmt.Errorf("GitHub dropped the queued job after 24 hours")
+				}
+				if len(pieces) == 0 {
+					return 125, f.api.rejectedWorkflow(run.CheckSuiteID)
+				}
 				if len(pieces) != 1 {
 					return 125, fmt.Errorf("expected one Piece, got %d", len(pieces))
 				}
 				return f.result(pieces[0])
 			}
 		}
-		if err := f.clock.Wait(f.api.ctx, 3*time.Second); err != nil {
+		delay := 3 * time.Second
+		if !started && !warned {
+			if remaining := startWait - f.clock.Now().Sub(f.pushed); remaining > 0 {
+				delay = min(delay, remaining)
+			} else {
+				fmt.Fprintf(f.stderr, "  Still waiting after 2 minutes. The budget may be full. %s On-Demand requests for 16 vCPUs never start. Press Ctrl-C to cancel.\n", f.api.setupHint(run))
+				warned = true
+			}
+		}
+		if err := f.clock.Wait(f.api.ctx, delay); err != nil {
 			return 125, err
 		}
 		if err := f.api.get(fmt.Sprintf("actions/runs/%d", run.ID), &run); err != nil {

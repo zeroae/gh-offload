@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -141,11 +142,17 @@ func (g gitRepo) send(s snapshot, url, id string, command []string) (string, err
 	return sha, g.push(url, id, sha, "")
 }
 
+var missingWorkflowScope = regexp.MustCompile("(?i)without [`'\"]?workflow[`'\"]? scope")
+
 // Push by URL so Git won't create a local remote-tracking ref. An empty
 // expected object means the branch must not already exist.
 func (g gitRepo) push(url, id, sha, expected string) error {
 	ref := "refs/heads/offload/" + id
 	_, err := g.git("push", "--quiet", "--no-verify", "--no-follow-tags", "--recurse-submodules=no",
 		"--force-with-lease="+ref+":"+expected, url, sha+":"+ref)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && missingWorkflowScope.Match(exit.Stderr) {
+		return errors.New("GitHub refused the push without workflow scope. Run gh auth refresh -s workflow")
+	}
 	return err
 }
