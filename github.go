@@ -54,7 +54,7 @@ type github struct {
 	deadline   time.Time
 	waitOnly   bool // Apply the deadline to retry waits, not the request itself.
 	onDeadline func()
-	retryAt    *time.Time // Shared across discovery, history and polling.
+	schedule   *requestSchedule // Shared across discovery, history and polling.
 	client     *http.Client
 	repo       string
 	pushURL    string
@@ -121,7 +121,7 @@ func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, 
 	if _, err := g.checkPushURL(url); err != nil {
 		return nil, err
 	}
-	api := &github{ctx: g.ctx, clock: clock, retryAt: new(time.Time), repo: match[1], pushURL: url, client: &http.Client{
+	api := &github{ctx: g.ctx, clock: clock, schedule: new(requestSchedule), repo: match[1], pushURL: url, client: &http.Client{
 		Transport: transport, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -130,7 +130,7 @@ func destination(g gitRepo, transport http.RoundTripper, clock clock) (*github, 
 		Private    bool
 		Visibility string
 	}
-	if _, err := api.read(api.client, "", &info, 3*time.Second); err != nil || !strings.EqualFold(info.FullName, api.repo) {
+	if err := api.readJSON("", &info, 3*time.Second); err != nil || !strings.EqualFold(info.FullName, api.repo) {
 		return nil, fmt.Errorf("cannot verify origin. Check the repository URL, network and gh auth status.")
 	}
 	if info.Visibility == "internal" {
@@ -209,8 +209,20 @@ func (b *logBody) Close() error {
 const followRetryBudget = 5 * time.Minute
 
 func (api *github) get(path string, target any) error {
-	_, err := api.read(api.client, path, target, followRetryBudget)
-	return err
+	return api.readJSON(path, target, followRetryBudget)
+}
+
+func (api *github) readJSON(path string, target any, budget time.Duration) error {
+	var data []byte
+	_, err := api.read(api.client, path, budget, func(body io.Reader) error {
+		var err error
+		data, err = io.ReadAll(body)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, target)
 }
 
 // Discovery and history have hard deadlines. During polling, the
@@ -234,20 +246,44 @@ func (api *github) wait(delay time.Duration) error {
 	return api.clock.Wait(api.ctx, delay)
 }
 
-// Only retry GETs. Decode JSON after a complete read, and never replay
-// streamed log bytes once the caller has started printing them.
-func (api *github) read(client *http.Client, path string, target any, budget time.Duration) (io.ReadCloser, error) {
+type requestSchedule struct {
+	retryAt time.Time
+	next    time.Time
+}
+
+// Allow a burst for discovery and history. A budget of 250 requests
+// plus one every five seconds stays under 1,000 in any hour, including
+// retries, with room for Ctrl-C to cancel immediately.
+func (api *github) reserveRequest() error {
+	const interval = 5 * time.Second
+	const burst = 250
+	if delay := api.schedule.next.Add(-(burst - 1) * interval).Sub(api.clock.Now()); delay > 0 {
+		if err := api.wait(delay); err != nil {
+			return err
+		}
+	}
+	if now := api.clock.Now(); now.After(api.schedule.next) {
+		api.schedule.next = now
+	}
+	api.schedule.next = api.schedule.next.Add(interval)
+	return nil
+}
+
+// Only buffered reads can retry a broken response body. With no consume
+// function the caller streams the log directly and owns the response.
+func (api *github) read(client *http.Client, path string, budget time.Duration, consume func(io.Reader) error) (io.ReadCloser, error) {
+	log := strings.HasSuffix(path, "/logs")
 	label := path
-	if target == nil {
+	if log {
 		label = "step log"
 	}
 	until := api.clock.Now().Add(budget)
 	// An advisory history check can run out of time before GitHub's
 	// rate limit resets. The next poll must honor the remaining wait.
-	if api.retryAt.After(until) {
+	if api.schedule.retryAt.After(until) {
 		return nil, fmt.Errorf("cannot read %s: rate limit exceeds retry budget", label)
 	}
-	if remaining := api.retryAt.Sub(api.clock.Now()); remaining > 0 {
+	if remaining := api.schedule.retryAt.Sub(api.clock.Now()); remaining > 0 {
 		if err := api.wait(remaining); err != nil {
 			return nil, err
 		}
@@ -262,7 +298,10 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		}
 		return err
 	}
-	for {
+	for attempt := 1; ; attempt++ {
+		if err := api.reserveRequest(); err != nil {
+			return nil, deadlineError(err)
+		}
 		bounded := *client
 		if !api.deadline.IsZero() && !api.waitOnly {
 			remaining := api.deadline.Sub(api.clock.Now())
@@ -277,20 +316,19 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		retry := true
 		if err == nil {
 			if res.StatusCode == http.StatusOK {
-				if target == nil {
+				if consume == nil {
 					return res.Body, nil
 				}
-				var data []byte
-				data, err = io.ReadAll(res.Body)
+				err = consume(res.Body)
 				if err == nil {
 					res.Body.Close()
-					return nil, json.Unmarshal(data, target)
+					return nil, nil
 				}
 			} else {
 				status := res.StatusCode
 				failure := githubStatus{code: status}
 				switch {
-				case target == nil && status == http.StatusNotFound:
+				case log && status == http.StatusNotFound:
 					// Storage may lag completion for a few seconds.
 					missing++
 					delay, retry = 2*time.Second, missing < 15
@@ -303,7 +341,7 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 						(res.Header.Get("X-RateLimit-Remaining") == "0" || res.Header.Get("Retry-After") == "") {
 						delay = max(delay, time.Unix(reset, 0).Sub(api.clock.Now()))
 					}
-					*api.retryAt = api.clock.Now().Add(delay)
+					api.schedule.retryAt = api.clock.Now().Add(delay)
 				case status < 500:
 					retry = false
 				}
@@ -326,7 +364,11 @@ func (api *github) read(client *http.Client, path string, target any, budget tim
 		if res == nil || res.StatusCode != http.StatusNotFound {
 			backoff = min(2*backoff, 30*time.Second)
 		}
-		if !retry || api.clock.Now().Add(delay).After(until) {
+		// A finished window has a second source at command completion.
+		// Bound its attempts even if failures alternate between kinds.
+		const windowAttempts = 6
+		exhausted := log && consume != nil && attempt >= windowAttempts
+		if !retry || exhausted || api.clock.Now().Add(delay).After(until) {
 			return nil, fmt.Errorf("cannot read %s: %w", label, err)
 		}
 		lastFailure = err
@@ -403,7 +445,7 @@ func (api *github) annotations(id int64) ([]annotation, error) {
 
 // Only log downloads redirect, to a signed storage URL. Keep it out of
 // diagnostics and leave the redirect policy for repository checks intact.
-func (api *github) stepLog(jobID int64, number int) (io.ReadCloser, error) {
+func (api *github) stepLog(jobID int64, number int, consume func(io.Reader) error) (io.ReadCloser, error) {
 	client := *api.client
 	client.Timeout = 0
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -413,5 +455,5 @@ func (api *github) stepLog(jobID int64, number int) (io.ReadCloser, error) {
 		return nil
 	}
 	path := fmt.Sprintf("actions/jobs/%d/steps/%d/logs", jobID, number)
-	return api.read(&client, path, nil, followRetryBudget)
+	return api.read(&client, path, followRetryBudget, consume)
 }

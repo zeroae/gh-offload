@@ -165,8 +165,10 @@ exit 7`)
 // The first step after the command is number 5, even when its name changes.
 type windowRun struct {
 	*actions
-	windows []windowLog
-	rest    string
+	windows   []windowLog
+	rest      string
+	omit      func(int) bool
+	cancelled bool
 }
 
 type windowLog struct {
@@ -191,7 +193,9 @@ func (w *windowRun) RoundTrip(req *http.Request) (*http.Response, error) {
 	status, conclusion := "in_progress", ""
 	if elapsed >= duration {
 		status, conclusion = "completed", "success"
-		if w.exit != 0 {
+		if w.cancelled {
+			conclusion = "cancelled"
+		} else if w.exit != 0 {
 			conclusion = "failure"
 		}
 	}
@@ -201,6 +205,9 @@ func (w *windowRun) RoundTrip(req *http.Request) (*http.Response, error) {
 	case "/actions/runs/24/jobs":
 		var steps []string
 		add := func(number int, name, status, result string) {
+			if w.omit != nil && w.omit(number) {
+				return
+			}
 			steps = append(steps, fmt.Sprintf(`{"number":%d,"name":%q,"status":%q,"conclusion":%q}`, number, name, status, result))
 		}
 		add(4, "offload", status, conclusion)
@@ -211,7 +218,11 @@ func (w *windowRun) RoundTrip(req *http.Request) (*http.Response, error) {
 				add(5+i, "Output", "in_progress", "")
 				break
 			}
-			add(5+i, "offload", "completed", "success")
+			if w.cancelled && i == len(w.windows)-1 {
+				add(5+i, "offload", "completed", "cancelled")
+			} else {
+				add(5+i, "offload", "completed", "success")
+			}
 		}
 		if status == "completed" {
 			for i := len(w.windows); i < 124; i++ {

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +18,10 @@ type follower struct {
 	runID           int64
 	runURL          string
 	completed       bool
+	commandNumber   int
 	lastWindow      int
+	shown           int
+	gap             bool
 	clock           clock
 	started, pushed time.Time
 	limit           time.Duration
@@ -85,6 +86,10 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 }
 
 func (f *follower) follow(sha string) (int, error) {
+	// Let Write report EPIPE so the completed branch still gets deleted.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, syscall.SIGPIPE)
+	defer signal.Stop(pipe)
 	run, err := f.findRun(sha)
 	if err != nil {
 		return 125, err
@@ -194,66 +199,37 @@ var errTimedOut = errors.New("timed out")
 var errRemoteCancel = errors.New("cancelled on GitHub")
 var userCancel = regexp.MustCompile(`^The run was cancel(?:l)?ed by @?[a-zA-Z0-9-]+\.?$`)
 
-// Window names are command output. Only the step numbers relative to
-// the background command identify the windows, wait and final remainder.
-func (f *follower) showWindows(p job) error {
-	var command int
-	for _, s := range p.Steps {
-		if command == 0 {
-			if s.Name == "offload" {
-				command = s.Number
-			}
-			continue
-		}
-		n := s.Number - command
-		if s.Number <= f.lastWindow || n == windowCount+1 || n > windowCount+2 || s.Conclusion == "skipped" {
-			continue
-		}
-		if s.Status != "completed" {
-			break
-		}
-		if err := f.printStepLog(f.stdout, p.ID, s, true); err != nil {
-			return err
-		}
-		f.lastWindow = s.Number
-	}
-	return nil
-}
-
 func (f *follower) result(p job) (int, error) {
 	var command jobStep
 	for _, s := range p.Steps {
-		if s.Name == "offload" {
+		if f.commandNumber != 0 && s.Number > f.commandNumber {
+			break
+		}
+		if s.Number == f.commandNumber && s.Name == "offload" {
 			command = s
 			break
 		}
 		if s.Conclusion == "failure" {
 			if s.Name == "submodules" {
-				if err := f.printStepLog(f.stderr, p.ID, s, false); err != nil {
+				err := f.streamStep(p.ID, s, func(line string) error {
+					_, err := io.WriteString(f.stderr, line)
+					return err
+				})
+				if err != nil {
 					fmt.Fprintln(f.stderr, "  cannot show Git's error:", err)
 				}
 			}
 			return 125, fmt.Errorf("command did not start because %s failed", s.Name)
 		}
 	}
-	if command.Conclusion == "success" || command.Conclusion == "failure" {
-		if f.lastWindow == 0 {
-			if err := f.printStepLog(f.stdout, p.ID, command, false); err != nil {
-				return 125, err
-			}
-		}
-		if command.Conclusion == "success" {
-			return 0, nil
-		}
+	switch command.Conclusion {
+	case "success":
+		return 0, nil
+	case "failure":
 		return f.exitCode(p.ID)
 	}
-	// A cancelled step alone identifies neither a timeout nor a person.
 	started := command.Conclusion == "cancelled" || command.Conclusion == "timed_out"
-	if started && f.lastWindow == 0 {
-		if err := f.printStepLog(f.stdout, p.ID, command, false); err != nil {
-			fmt.Fprintln(f.stderr, " ", err)
-		}
-	}
+	// A cancelled step alone identifies neither a timeout nor a person.
 	timedOut := p.Conclusion == "timed_out" || command.Conclusion == "timed_out"
 	if !timedOut && (p.Conclusion == "cancelled" || started) {
 		notes, err := f.api.annotations(p.ID)
@@ -285,50 +261,6 @@ func (f *follower) result(p job) (int, error) {
 	return 125, fmt.Errorf("command did not finish")
 }
 
-func (f *follower) printStepLog(w io.Writer, id int64, step jobStep, window bool) error {
-	log, err := f.api.stepLog(id, step.Number)
-	if err != nil {
-		return err
-	}
-	defer log.Close()
-	// Let Write report EPIPE so the completed branch still gets deleted.
-	pipe := make(chan os.Signal, 1)
-	signal.Notify(pipe, syscall.SIGPIPE)
-	defer signal.Stop(pipe)
-	if window {
-		return printWindow(w, log, step.Conclusion != "success")
-	}
-	return printLog(w, log, step.Conclusion != "success")
-}
-
-func printWindow(w io.Writer, log io.Reader, failed bool) error {
-	var body bytes.Buffer
-	if err := printLog(&body, log, failed); err != nil {
-		return err
-	}
-	open, lines, ok := bytes.Cut(body.Bytes(), []byte("\n"))
-	token, stop := bytes.CutPrefix(bytes.TrimSuffix(open, []byte("\r")), []byte("::stop-commands::"))
-	if !ok || !stop || len(token) == 0 {
-		return errors.New("missing output window stop marker")
-	}
-	// The runner can mask both tokens as "***". Only the final line
-	// closes the window, even when the command printed the same text.
-	lines = bytes.TrimSuffix(lines, []byte("\n"))
-	at := bytes.LastIndexByte(lines, '\n') + 1
-	resume := "::" + string(token) + "::"
-	last := strings.TrimSuffix(string(lines[at:]), "\r")
-	lines = lines[:at]
-	switch last {
-	case resume:
-	case resume + "no-newline":
-		lines = bytes.TrimSuffix(lines, []byte("\n"))
-	default:
-		return errors.New("missing output window resume marker")
-	}
-	_, err := w.Write(lines)
-	return err
-}
-
 var exitMessage = regexp.MustCompile(`^Process completed with exit code ([0-9]+)\.$`)
 
 // A log can contain anything the program printed. Only the check run's
@@ -354,44 +286,4 @@ func (f *follower) exitCode(id int64) (int, error) {
 		return 125, fmt.Errorf("GitHub reported failure without an exit code annotation")
 	}
 	return code, nil
-}
-
-// The runner prefixes the first timestamp of each 2 MiB block with a BOM.
-var timestamp = regexp.MustCompile(`^\x{FEFF}?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z `)
-
-func printLog(w io.Writer, body io.Reader, failed bool) error {
-	r := bufio.NewReader(body)
-	header := false
-	for first := true; ; first = false {
-		line, err := r.ReadString('\n')
-		if stamp := timestamp.FindStringIndex(line); stamp != nil {
-			line = line[stamp[1]:]
-		}
-		if first {
-			header = strings.HasPrefix(line, "##[group]") || strings.HasPrefix(line, "##[endgroup]")
-		}
-		if header {
-			header = !strings.HasPrefix(line, "##[endgroup]")
-		} else {
-			// Only the final runner diagnostic belongs to a failed step.
-			// Identical lines in command output must survive.
-			if msg, ok := strings.CutPrefix(line, "##[error]"); failed && ok {
-				msg = strings.TrimRight(msg, "\r\n")
-				if exitMessage.MatchString(msg) || msg == "The operation was canceled." {
-					if _, next := r.Peek(1); next == io.EOF {
-						return nil
-					}
-				}
-			}
-			if _, writeErr := io.WriteString(w, line); writeErr != nil {
-				return writeErr
-			}
-		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
 }

@@ -146,7 +146,7 @@ func outputWindows() []step {
 	}
 	return append(windows,
 		step{Name: "wait", Wait: "command"},
-		step{Name: "rest", If: "always() && steps.prepare.outcome == 'success' && " + unfinished, Run: show + "5"},
+		step{Name: "rest", If: "always() && steps.prepare.outcome == 'success' && " + unfinished, Run: show + "5 rest"},
 	)
 }
 

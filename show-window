@@ -5,12 +5,20 @@ set -e
 d=$RUNNER_TEMP/offload
 until=$((SECONDS + $1))
 from=$(cat "$d/pos")
+# A cancellation can stop cat before we save its new offset. Let the
+# follower align this last window with output it may already have seen.
+if [ "$2" = rest ]; then
+  echo "offload-from $(head -c "$from" "$d/log" | wc -l)"
+fi
 token=offload-$RANDOM$RANDOM$RANDOM
 suffix=
 echo "::stop-commands::$token"
 while :; do
   done=false
   if [ -e "$d/done" ]; then done=true; fi
+  # A cancelled command may never signal done. There is no next window
+  # to finish a fragment once the post-wait step reaches its last read.
+  if [ "$2" = rest ] && [ "$SECONDS" -ge "$until" ]; then done=true; fi
   size=$(wc -c < "$d/log")
   if [ "$size" -gt "$from" ]; then
     tail -c +$((from + 1)) "$d/log" | head -c $((size - from)) > "$d/chunk"
@@ -29,10 +37,15 @@ while :; do
       if [ -n "$suffix" ]; then printf '\n' >> "$d/lines"; fi
       cat "$d/lines"
       from=$size
-      echo "$from" > "$d/pos"
+      echo "$from" > "$d/next"
+      mv "$d/next" "$d/pos"
     fi
   fi
-  if "$done" || [ "$SECONDS" -ge "$until" ]; then break; fi
+  if "$done"; then break; fi
+  if [ "$SECONDS" -ge "$until" ]; then
+    if [ "$2" = rest ]; then continue; fi
+    break
+  fi
   sleep 1
 done
 echo "::$token::$suffix"
