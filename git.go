@@ -76,7 +76,7 @@ func (g gitRepo) input(data string, args ...string) (string, error) {
 	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
-var addFailure = regexp.MustCompile(`^(?:error: open|fatal:) '?([^']+?)'?: (Permission denied|clean filter|Input/output error)`)
+var addFailure = regexp.MustCompile(`^(?:error: open\("|fatal: )(.+?)(?:"\))?: (Permission denied|clean filter|Input/output error)`)
 
 // With several tips, merge-base compares HEAD with a hypothetical merge of
 // those tips. A newer commit held only by another remote cannot qualify.

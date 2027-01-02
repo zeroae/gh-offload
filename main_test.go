@@ -574,3 +574,17 @@ func TestWorkflowRefusesInputsItCannotRepresent(t *testing.T) {
 	contains(t, msg, "--env", "proxy", "PROXY", "case", "UTF-8", "NAME", "argument 2")
 	excludes(t, msg, "first", "second", "caf")
 }
+
+func TestUnreadableFileNamesPathAndRemedy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 000 files")
+	}
+	r := newRepo(t)
+	r.write("protected file", "private-detail")
+	if err := os.Chmod(filepath.Join(r.dir, "protected file"), 0); err != nil {
+		t.Fatal(err)
+	}
+	msg := r.refused("--", "true")
+	contains(t, msg, "protected file", "Permission denied", "Check file permissions")
+	excludes(t, msg, "private-detail")
+}
