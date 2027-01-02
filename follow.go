@@ -18,6 +18,7 @@ import (
 type follower struct {
 	api             *github
 	runID           int64
+	runURL          string
 	completed       bool
 	lastWindow      int
 	clock           clock
@@ -55,7 +56,7 @@ func (f *follower) findRun(sha string) (workflowRun, error) {
 			for _, r := range page.Runs {
 				path, _, _ := strings.Cut(r.Path, "@")
 				if r.HeadSHA == sha && r.Event == "push" && path == workflowPath {
-					f.runID = r.ID
+					f.runID, f.runURL = r.ID, r.HTMLURL
 					f.completed = r.Status == "completed"
 					fmt.Fprintln(f.stderr, " ", r.HTMLURL)
 					return r, nil
